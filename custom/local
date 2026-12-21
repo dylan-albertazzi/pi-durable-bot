@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+root=$(pwd -P)
+state="${POTS_STATE:-$root/../../work/pots-state}"
+mkdir -p "$state/tmp"
+state=$(cd "$state" && pwd -P)
+if [[ ${1:-} == setup ]]; then
+  /usr/bin/curl -fsS --unix-socket "$state/pots/gateway.sock" -H 'Content-Type: application/json' -d '{"local":true}' http://localhost/setup/link | /usr/bin/plutil -extract result.url raw -o - -
+  exit
+fi
+node="${POTS_NODE:-$root/../../work/node24/bin/node}"
+node=$("$node" -p "require('node:fs').realpathSync(process.execPath)")
+run=(/usr/bin/env -i HOME="$state" TMPDIR="$state/tmp" POTS_HOME="$state/pots" PATH="$(dirname "$node")" LANG=en_US.UTF-8 /usr/bin/sandbox-exec -D APP="$root" -D STATE="$state" -D NODE="$node" -f "$root/custom/local.sb" "$node")
+if [[ ${1:-} == check ]]; then
+  exec "${run[@]}" custom/check.mjs
+fi
+exec "${run[@]}" src/cli/pots.ts "$@"

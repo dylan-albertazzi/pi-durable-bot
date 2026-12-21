@@ -1,0 +1,29 @@
+name: Check Pots upstream
+on:
+  schedule:
+    - cron: '17 14 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: write
+concurrency: pots-upstream
+jobs:
+  check:
+    if: github.repository == 'dylan-albertazzi/pi-durable-bot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Propose upstream main when it contains new commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          ahead=$(gh api "$repo/compare/main...Crokily:main" --jq .ahead_by)
+          echo "New upstream commits: $ahead"
+          if [[ "$ahead" == 0 ]]; then exit 0; fi
+          current=$(gh api "$repo/pulls?state=open&base=main&head=Crokily:main" --jq length)
+          if [[ "$current" != 0 ]]; then echo 'Existing PR follows upstream main'; exit 0; fi
+          gh api "$repo/pulls" -f base=main -f head=Crokily:main \
+            -f title="Update Pots from upstream" \
+            -F maintainer_can_modify=false \
+            -f body="Review upstream changes, including workflows and dependency pins. Run CI manually if GitHub skipped it. Use a merge commit to preserve upstream history." --jq .html_url
