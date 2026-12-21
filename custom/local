@@ -6,6 +6,9 @@ root=$(pwd -P)
 state="${POTS_STATE:-$root/../../work/pots-state}"
 mkdir -p "$state/tmp"
 state=$(cd "$state" && pwd -P)
+if [[ ${1:-} == status ]]; then
+  exec /usr/bin/curl -fsS --unix-socket "$state/pots/gateway.sock" http://localhost/version
+fi
 if [[ ${1:-} == setup ]]; then
   /usr/bin/curl -fsS --unix-socket "$state/pots/gateway.sock" -H 'Content-Type: application/json' -d '{"local":true}' http://localhost/setup/link | /usr/bin/plutil -extract result.url raw -o - -
   exit

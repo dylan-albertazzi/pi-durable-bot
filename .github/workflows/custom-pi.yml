@@ -1,0 +1,41 @@
+name: Check Pi Durable
+on:
+  schedule:
+    - cron: '27 14 * * 2'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency: pi-version
+jobs:
+  update:
+    if: github.repository == 'dylan-albertazzi/pi-durable-bot'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check stable release and propose matching Pi pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current=$(node -p 'require("./package.json").dependencies["@earendil-works/pi-durable"]')
+          target=$(npm view @earendil-works/pi-durable version)
+          echo "Pinned: $current, latest: $target"
+          [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$target" == "$current" ]]; then exit 0; fi
+          if [[ "$(printf '%s\n' "$current" "$target" | sort -V | tail -1)" != "$target" ]]; then exit 0; fi
+          if [[ $(gh pr list --base main --search 'head:updates/pi-' --json number --jq length) != 0 ]]; then exit 0; fi
+          mapfile -t pins < <(node -e 'for(const [k,v] of Object.entries(require("./package.json").dependencies)) if(k.startsWith("@earendil-works/pi-") && v===process.argv[1]) console.log(k+"@"+process.argv[2])' "$current" "$target")
+          npm install --ignore-scripts --package-lock-only --save-exact --no-audit --no-fund "${pins[@]}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          branch="updates/pi-$target"
+          git switch -c "$branch"
+          git commit -m "Update Pi Durable and matching packages to $target" -- package.json package-lock.json
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "Update Pi Durable to $target" --body "Review lockstep Pi versions and run CI before merging."
