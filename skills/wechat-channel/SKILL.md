@@ -45,7 +45,7 @@ People report that WeChat refuses some networks at the scan, with "此OpenClaw�
 - **The reply window.** WeChat takes your messages to the person only for a while after their last message, and only a few after each one; their next message opens it again. Tencent does not document it. In a test (2026-12-04), WeChat took 8 messages after one of the person's, then refused every one until they wrote again. People report windows from a few minutes to 24 hours. A message WeChat does not take fails with ret -2, and the error says when the person last wrote. So a message you send later on your own, such as a reminder or a long task's result, may not go out, and many short messages use the window up: say what you have in few messages, say so when you promise one for later, and when one fails, tell them where else you can.
 - Sometimes WeChat answers a send with only `{"ret":0}` and no message ID, and the message never arrives. People report it since October 2026, for a WeChat account or a new bot, for hours at a time. The send fails then, with that reason.
 - You cannot edit or delete a message you sent, react to one, or read the history of the chat.
-- People see you typing ("对方正在输入中") while you work.
+- People see you typing ("对方正在输入中") while you or a child work for the chat.
 
 ## Files
 
@@ -86,4 +86,4 @@ The `call` tool, with the channel's `id` (`wechat`), calls any method of the iLi
 - About 16 KB of text in one message: 16,000 bytes in UTF-8, about 5,300 Chinese characters. A longer text is refused, not cut: send it in parts.
 - No reactions, edits, deletes, history or read receipts.
 - Messages sent to you while you were not running come when you start again (tested after 2 minutes; how long WeChat keeps them is not known).
-- If the computer stops between WeChat taking a message you sent and Pots recording it, the message goes again with the same client ID. WeChat for Windows showed such a repeat once (2026-12-04); other WeChat apps were not checked.
+- If the computer stops between WeChat taking a message you sent and Pots recording it, Pots cannot know that it went out. It does not send it again; you decide.

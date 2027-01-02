@@ -107,6 +107,7 @@ const input = (
     answered?: LoggedMessage[];
     deleted?: string[];
     images?: NewImage[];
+    threadReplies?: number;
   } = {},
 ): JudgeInput => {
   const all = [...messages, ...events.flatMap((e) => (e.message ? [e.message] : []))];
@@ -132,6 +133,7 @@ const input = (
     people: new Map(Object.entries(PEOPLE).map(([address, person]) => [address, { address, ...person }] as [string, LoggedPerson])),
     threadNames: more.threadNames ?? new Map(),
     ...(more.images ? { images: more.images } : {}),
+    ...(more.threadReplies !== undefined ? { threadReplies: more.threadReplies } : {}),
   });
 };
 
@@ -183,6 +185,16 @@ describe("the judge's input", () => {
       },
       events: [{ what: "message", message: "m7", where: "thread pane (thread of m5)", author: "Colin", time: t(7) }],
     });
+  });
+
+  it("has the platform's data for an event Pots has no word for, and the bot's own account, which that data names it by", () => {
+    const comment = event(undefined, "other", { person: "p:@colin", text: "doc.comment_added", data: '{"to_user_id":"probe"}' });
+    const { state } = judgeRequest(input([ask], [comment]));
+    assert.strictEqual(state.team_member_account, BOT.me);
+    assert.deepStrictEqual(state.new_events, [
+      { what: "other", where: "place view", author: "Colin", time: localMinute(0), text: "doc.comment_added", data: '{"to_user_id":"probe"}' },
+    ]);
+    assert.notProperty(judgeRequest(input([], [event(ask)])).state, "team_member_account");
   });
 
   it("is given to both judges in these names, the questions as Jev was tested with them", () => {
@@ -507,6 +519,29 @@ describe("the judge's input", () => {
     );
   });
 
+  it("shows of an open thread cut to its newest replies its first message, how many earlier replies it leaves out, and the newest, back to the oldest message an event is about", () => {
+    const root = logged("p:#dev/90", "colin", 90, "the plan", { thread: "p:#dev/90" });
+    const [r91, r92, r93, r94, r95] = [91, 92, 93, 94, 95].map((n) => logged(`p:#dev/${n}`, n % 2 ? "bloom" : "carol", n, `reply ${n}`, { thread: "p:#dev/90", ...(n === 94 ? { replyTo: "p:#dev/91" } : {}) }));
+    const pinned = notice("system", 92, "carol", "pinned a message", "p:#dev/90");
+    const cut = input([root, r91!, r92!, r93!, r94!], [event(r95!)], { threadReplies: 2, notices: [pinned] });
+    assert.deepStrictEqual(cut.threadPane, {
+      firstMessage: { id: "m1", time: t(90), ...COLIN, text: "the plan" },
+      earlierRepliesNotShown: 3,
+      replies: [
+        { id: "m2", time: t(94), ...CAROL, quote: { author: "Bloom", text: "reply 91" }, text: "reply 94" },
+        { id: "m3", new: true, time: t(95), ...BLOOM, text: "reply 95" },
+      ],
+    });
+    assert.deepStrictEqual(Object.entries(judgeRequest(cut).state.thread_pane as object).map(([key, value]) => (key === "earlier_replies_not_shown" ? value : key)), ["first_message", 3, "replies"]);
+    const edited = input([root, r91!, r92!, r93!, r94!], [event(r92!, "edit", { at: 96 * 60_000 }), event(r95!)], { threadReplies: 2, notices: [pinned] });
+    assert.strictEqual(edited.threadPane!.earlierRepliesNotShown, 1);
+    assert.deepStrictEqual(
+      edited.threadPane!.replies.map((item) => ("text" in item ? item.text : "notice" in item ? item.notice : item.id)),
+      ["reply 92", "Carol: pinned a message", "reply 93", "reply 94", "reply 95"],
+    );
+    assert.strictEqual(input([root, r91!, r92!, r93!, r94!], [event(r95!)]).threadPane!.earlierRepliesNotShown, undefined);
+  });
+
   it("opens the thread of the newest event that is in one", () => {
     assert.strictEqual(openThread([event(reply), event(lunch, "message", { at: 99 * 60_000 })]), "p:#dev/4");
     assert.strictEqual(openThread([event(add), event(reply)]), "p:#dev/4");
@@ -819,5 +854,5 @@ describe("the log, for the judge", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  });
 });

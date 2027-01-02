@@ -65,6 +65,7 @@ export interface JudgeEvent {
   readonly time: string;
   readonly emoji?: string;
   readonly text?: string;
+  readonly data?: string;
 }
 
 export interface JudgeImageFile {
@@ -75,11 +76,12 @@ export interface JudgeImageFile {
 
 export interface JudgeInput {
   readonly name: string;
+  readonly account?: string;
   readonly responsibilities: string;
   readonly now: string;
   readonly place: { readonly name: string; readonly kind: string; readonly description?: string };
   readonly placeView: readonly JudgeItem[];
-  readonly threadPane?: { readonly firstMessage: JudgeMessage | JudgeThread; readonly replies: readonly JudgeItem[] };
+  readonly threadPane?: { readonly firstMessage: JudgeMessage | JudgeThread; readonly earlierRepliesNotShown?: number; readonly replies: readonly JudgeItem[] };
   readonly events: readonly JudgeEvent[];
   readonly images?: readonly JudgeImageFile[];
 }
@@ -87,6 +89,7 @@ export interface JudgeInput {
 export interface JudgeAnswer {
   readonly related: number;
   readonly respond: number;
+  readonly again?: { readonly inMs: number; readonly words: readonly string[] };
 }
 
 export class JudgeRefused extends Error {

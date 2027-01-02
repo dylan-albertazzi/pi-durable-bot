@@ -29,7 +29,7 @@ export async function fakeTelegram() {
         return { ok: true, result: BOT };
       case "getUpdates": {
         updates = updates.filter((update) => update.update_id >= (params.offset ?? 0));
-        if (updates.length === 0) await Promise.race([new Promise<void>((resolve) => (wake = resolve)), closed]);
+        if (updates.length === 0 && params.timeout > 0) await Promise.race([new Promise<void>((resolve) => (wake = resolve)), closed, new Promise((resolve) => setTimeout(resolve, params.timeout * 1_000).unref())]);
         return { ok: true, result: updates };
       }
       case "sendMessage":
@@ -46,6 +46,7 @@ export async function fakeTelegram() {
             ...(params.message_thread_id ? { message_thread_id: params.message_thread_id, is_topic_message: true } : {}),
             ...(reply ? { reply_to_message: { message_id: reply, chat: { id: chat, type: "supergroup" }, date: 1793080300, text: "earlier" } } : {}),
             text: params.text ?? params.rich_message?.markdown,
+            ...(params.reply_markup ? { reply_markup: params.reply_markup } : {}),
           },
         };
       }

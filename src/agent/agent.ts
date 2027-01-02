@@ -2,10 +2,12 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, type Context, withAbortSignal, withTelemetry } from "@earendil-works/chord/context";
-import type { AssistantMessage, ImageContent, Message, Models, TextContent, Usage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type ImageContent, isRetryableAssistantError, type Message, type Models, type TextContent, type Usage } from "@earendil-works/pi-ai";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import {
+  AgentDoc,
+  AssistantEntry,
   configure,
   type Conversation,
   ConversationBusy,
@@ -39,10 +41,10 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
-import { type SqliteDatabase, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { type SqliteDatabase, SqliteStorage, type SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
 import { openNodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { type BashExecution, createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
-import { bool, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, bool, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { TelemetryCarrier, TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
 import {
   age,
@@ -64,22 +66,31 @@ import {
   descendants,
   endWaits,
   failureRequestId,
+  finishChild,
+  isWorking,
   keepAnswer,
   lastStep,
+  lastTidied,
   PERSON_CAME,
   personWaits,
+  type Tidied,
   WaitInterrupted,
 } from "./children.ts";
+import { AN_APP, AppCalls, type AppTool, appTool, calledByApp, notMade } from "./app-calls.ts";
+import { type CallPictures, withCallPictures } from "./call-pictures.ts";
 import { BackgroundCommands, BackgroundCommandsDoc, type CommandRecord, type RunningCommand } from "./background.ts";
+import type { Choices, ChoicesSent } from "../core/choices.ts";
 import type { KnownSecrets } from "../core/secrets.ts";
+import { carriesOn, endedBy } from "../core/outage.ts";
+import { SQLITE, sqliteErrorIn } from "../core/sql.ts";
 import { TIME_SCALE } from "../core/time.ts";
-import { Availability, FIRST_GAP_MS, type Failing, MAX_GAP_MS, MODEL_BACK_ENTRY, priced, readFailing, readTries } from "./availability.ts";
+import { Availability, FIRST_GAP_MS, type Failing, type HoldInfo, MAX_GAP_MS, MODEL_BACK_ENTRY, MODEL_SWITCH_ENTRY, priced, readFailing, readTries } from "./availability.ts";
 import type { Codemode } from "./codemode.ts";
 import type { Mcp } from "./mcp.ts";
-import { deleteLeftForks, lastAnswer, type MemoryHost, MemoryPasses, readPaths, withAgeNote } from "./memory.ts";
+import { deleteLeftForks, withAgeNote } from "./memory.ts";
 import { modelRef, notOffered, POTS_IDENTITY, requireModel, within } from "./models.ts";
 import { photonImages } from "./photon.ts";
-import type { CommandScopes } from "./scopes.ts";
+import { type CommandScopes, scopeList } from "./scopes.ts";
 import { NO_SCREEN, renderBusy, type Screen, ScreenLeases } from "./screen.ts";
 import { CacheRetentions } from "./retention.ts";
 import { ToolEnvironments } from "./tool-environment.ts";
@@ -113,12 +124,16 @@ interface Stop {
 }
 
 interface AgentActions {
-  send(to: string, text: string, sendId: string, trace?: TelemetrySpan): Promise<{ message: string; recovered?: boolean; repeated?: boolean }>;
+  send(to: string, text: string, sendId: string, trace?: TelemetrySpan, choices?: Choices): Promise<{ message: string; recovered?: boolean; repeated?: boolean; choices?: ChoicesSent }>;
   react(message: string, emoji: string, remove: boolean, trace?: TelemetrySpan): Promise<void>;
   call(channel: string, method: string, params: Record<string, unknown>, trace?: TelemetrySpan): Promise<unknown>;
 }
 
-export type Told = { release?: string; ran?: string };
+const TOLD = ["release", "ran", "list", "tidy"] as const;
+
+export type Told = { [Fact in (typeof TOLD)[number]]?: string };
+
+const WAKE_ENTRY = "bot.wake";
 
 const ToldDoc = defineDoc<{ [Fact in keyof Told]?: { value: string; by: string } }>({
   checkpointWhen: () => false,
@@ -143,21 +158,75 @@ export interface Compaction {
   backgroundTokens?: number;
 }
 
-export type Database = SqliteDatabase;
-
-export function openDatabase(path: string): Promise<Database> {
-  return openNodeSqliteDatabase(path);
+export interface Database extends SqliteDatabase {
+  readonly storageError: Error | undefined;
 }
 
+export async function openDatabase(path: string, options: { busyTimeoutMs?: number } = {}): Promise<Database> {
+  const database = await openNodeSqliteDatabase(path, options);
+  // pi's setting, NORMAL, can lose the newest commits when the power goes: https://www.sqlite.org/pragma.html#pragma_synchronous
+  // On macOS, fsync leaves them in the drive's cache: https://www.sqlite.org/pragma.html#pragma_fullfsync
+  await database.exec("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON");
+  let storageError: Error | undefined;
+  const watched = <T>(work: Promise<T>): Promise<T> =>
+    work.catch((error: unknown) => {
+      storageError ??= sqliteErrorIn(error, [SQLITE.IOERR, SQLITE.FULL]);
+      throw error;
+    });
+  return {
+    get storageError() {
+      return storageError;
+    },
+    exec: (sql) => watched(database.exec(sql)),
+    run: (sql, ...params) => watched(database.run(sql, ...params)),
+    runCounted: (sql, ...params) => watched(database.runCounted(sql, ...params)),
+    // Node's get() does not look at how the statement ends, which is where a write is committed: https://github.com/nodejs/node/blob/v24.22.1/src/node_sqlite.cc#L3276
+    get: async <T extends object>(sql: string, ...params: SqliteValue[]) => (await watched(database.all<T>(sql, ...params)))[0],
+    all: (sql, ...params) => watched(database.all(sql, ...params)),
+    transaction: (callback) => watched(database.transaction(callback)),
+    close: () => database.close(),
+  };
+}
+
+const callPictures = (from: CallPictures) =>
+  hook(GenerationTask, {
+    beforeRequest: async (request, api) => {
+      if (api.conversationId !== ROOT_CONVERSATION_ID) return undefined;
+      const messages = await withCallPictures(request.messages, from);
+      return messages && { messages };
+    },
+  });
+
+export type StandIn = {
+  model: string;
+  own: string;
+  why: string;
+  since: number;
+  limits: { [model: string]: Pick<HoldInfo, "since" | "until" | "checksEnd"> };
+};
+
+const StandInDoc = defineDoc<{ now?: StandIn }>({
+  checkpointWhen: () => false,
+  kind: "bot.stand-in",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+});
+
 export interface AgentOptions {
+  callPictures?: CallPictures;
   database: Database;
   secrets?: KnownSecrets;
   models: Models;
   availability?: Availability;
-  modelBack?: (failing: Failing, now: number) => Promise<{ text: string; dropped: () => void } | undefined>;
+  modelBack?: (failing: Failing, now: number, switched: boolean) => Promise<{ text: string; dropped: () => void } | undefined>;
   cacheWarming?: () => CacheWarmingMode;
   model: string;
   thinking: Thinking;
+  ownModel?: () => string;
+  standIn?: (kept: StandIn) => { model: string; thinking: Thinking } | undefined;
   compaction: () => Compaction;
   workspace: string;
   shellEnv: NodeJS.ProcessEnv;
@@ -182,7 +251,7 @@ export interface AgentOptions {
     failed(failure: ChildFailure, context: Context): Promise<string>;
   };
   refreshPinned?: () => Promise<void>;
-  memory?: MemoryHost;
+  memoryFolders?: () => readonly string[];
   toolPolicy?: ToolHooks["beforeTool"];
   codemode: Codemode;
   mcp?: Mcp;
@@ -241,18 +310,20 @@ export class Agent {
   #runSince: number | undefined;
   #runSeen = false;
   readonly #runListeners = new Set<(inputs: readonly string[] | undefined) => void>();
+  readonly #childrenListeners = new Set<() => void>();
   #retry: { at: number; error: string } | undefined;
   readonly #retryListeners = new Set<(retry: { at: number; error: string } | undefined) => void>();
   #disposeView?: () => void;
   #children: readonly ChildInfo[] = [];
   #disposeChildren?: () => void;
-  #memory: MemoryPasses | undefined;
   #warming: CacheWarming | undefined;
   #retentions!: CacheRetentions;
   #childExtensions: { add: readonly Extension[]; remove: readonly Extension[] } = { add: [], remove: [] };
   #startChild?: ChildrenTools["start"];
+  #appCalls!: AppCalls;
   #childModel?: (model: string) => Promise<{ model: ModelRef } | { refused: string }>;
   #closing = false;
+  #failure: Error | undefined;
   #unfinishedStops: Stop[] = [];
   #background!: BackgroundCommands;
   #disposeInbox?: () => void;
@@ -269,7 +340,6 @@ export class Agent {
     beforeChildFailure?: (reporter: string) => void;
     afterChildFailure?: (reporter: string) => void;
     beforeChildKeep?: (child: string, signal: AbortSignal) => Promise<void>;
-    beforeMemoryPass?: () => void;
     afterModelBack?: () => void;
     afterCommandMove?: (task: string) => void;
     afterCommandOutcome?: (task: string) => void;
@@ -295,10 +365,8 @@ export class Agent {
         property === "close" ? async () => {} : typeof Reflect.get(target, property) === "function" ? Reflect.get(target, property).bind(target) : Reflect.get(target, property),
     });
     const storage = await SqliteStorage.open(connection, { prefix: "pi_" });
-    if (options.memory) {
-      const left = await deleteLeftForks(options.database);
-      if (left > 0) options.log("deleted memory forks a stop left", { forks: left });
-    }
+    const left = await deleteLeftForks(options.database);
+    if (left > 0) options.log("deleted memory forks a stop left", { forks: left });
     const text = (value: string) => [{ type: "text" as const, text: value }];
     const leases = () => options.screen.leases ?? ScreenLeases.shared();
     let children: readonly ChildInfo[] = [];
@@ -369,7 +437,11 @@ export class Agent {
                   : Reflect.get(target, property, target),
           });
           try {
-            return await tool.execute(args, wrapped, call);
+            const result = await tool.execute(args, wrapped, call);
+            const forScripts = result.structuredOutput as { truncated?: boolean } | undefined;
+            // pi gives a script the start and the end of a long output from its file, not masked, and the cut can be inside a secret: https://github.com/earendil-works/pi/blob/v1.12.0/packages/durable/src/tools/bash.ts#L207-L245
+            if (!movable || !masked || !forScripts?.truncated) return result;
+            return { ...result, structuredOutput: { ...forScripts, output: wrapped.retainedOutput().text } };
           } finally {
             flush();
             outputs.delete(key);
@@ -382,12 +454,15 @@ export class Agent {
         description:
           "Say something in a channel. to: a place, thread, message or person address, copied from a wake message or the log. " +
           "A place gets a new message; a thread or message gets a reply in that thread; a person gets a DM. text: Markdown; " +
-          "write <person address> to mention someone. Sent once, also across restarts; on some channels, a crash or a lost connection at the moment of the send can post it twice. Returns the new message's address.",
-        parameters: obj({ to: str(), text: str() }, { open: true }),
+          "write <person address> to mention someone. choices: short answers shown as buttons under the message, one press each; the first press wakes you with the choice " +
+          "and who chose it, and Pots marks the message with it. Where the chat app shows no buttons for them, they go at the end of the text as a numbered list. " +
+          "Sent once, also across restarts; when the outcome is not known, the error says so. Returns the new message's address, and how the choices went.",
+        parameters: obj({ to: str(), text: str(), choices: opt(arr(str())) }, { open: true }),
         replay: "safe",
         execute: async (args, api, call) => {
-          const sent = await actions.send(args.to, args.text, `tool:${api.taskId}`, call.telemetry);
-          return { output: text(`sent: ${sent.message}${sent.recovered ? " (found after a restart, not sent again)" : ""}`) };
+          const sent = await actions.send(args.to, args.text, `tool:${api.taskId}`, call.telemetry, args.choices);
+          const shown = !sent.choices ? "" : sent.choices.as === "buttons" ? " (choices as buttons)" : ` (choices as a numbered list at the end of the text: ${sent.choices.why})`;
+          return { output: text(`sent: ${sent.message}${shown}${sent.recovered ? " (found after a restart, not sent again)" : ""}`) };
         },
       }),
       defineTool({
@@ -430,13 +505,13 @@ export class Agent {
         execute: async (args, api, call) => {
           const screen = options.screen.current();
           if (screen.key === undefined) return { output: text(NO_SCREEN), isError: true };
-          const taken = leases().take(screen.key, {
-            bot: options.screen.bot,
-            name: options.screen.name(),
-            agent: describeAgent(String(api.conversationId)),
-            conversation: String(api.conversationId),
-          });
-          if (!taken.ok) return { output: text(renderBusy(screen, taken.lease, leases().idleMs, options.screen.bot)), isError: true };
+          const app = await calledByApp(api, call);
+          const conversation = app ? `app-call:${api.taskId}` : String(api.conversationId);
+          const taken = leases().take(screen.key, { bot: options.screen.bot, name: options.screen.name(), agent: app ? AN_APP : describeAgent(conversation), conversation });
+          if (!taken.ok) {
+            const busy = renderBusy(screen, taken.lease, leases().idleMs, options.screen.bot);
+            return { output: text(busy), isError: true, ...(app ? notMade(busy) : {}) };
+          }
           try {
             const note = await options.screen.before?.(() => !call.abortSignal?.aborted && taken.held()).catch((error: unknown) => `Pots could not prepare the screen: ${error instanceof Error ? error.message : String(error)}`);
             if (options.screen.before && !taken.held()) {
@@ -447,6 +522,7 @@ export class Agent {
             return await createBashTool({ prepare: environment({ ...screen.env, ...(await childEnv(api.conversationId, () => api.snapshot(Children, ROOT_CONVERSATION_ID, call))) }) }).execute(args, api, call);
           } finally {
             taken.done();
+            if (app) self().#releaseScreen(conversation);
           }
         },
       }),
@@ -497,7 +573,7 @@ export class Agent {
       name: "bot",
       tools: [...channelTools, screenTool],
       sections: options.sections.map((part) => section(part.name, render(part), { tag: false })),
-      hooks: [recordRefresh],
+      hooks: [recordRefresh, ...(options.callPictures ? [callPictures(options.callPictures)] : [])],
     });
     const firstText = async (conversation: ConversationId, name: string, context: Context) => {
       const page = await (await harness?.conversation(conversation, context))?.entries({ order: "ascending" }, 10, undefined, context);
@@ -523,6 +599,7 @@ export class Agent {
     const environments = new ToolEnvironments();
     const availability = options.availability ?? new Availability();
     if (!options.availability) availability.start();
+    const watched = availability.wrap(models);
     const notes = new WeakMap<AbortSignal, { text: string; at: number; dropped: () => void }>();
     const drop = (signal: AbortSignal, note: { dropped: () => void }) => {
       if (notes.get(signal) !== note) return;
@@ -544,11 +621,14 @@ export class Agent {
           ...(secrets ? { mask: (text: string) => secrets.mask(text), protect: secrets.paths() } : {}),
           native: (conversation === String(ROOT_CONVERSATION_ID) || child !== undefined) && !options.toolPolicy,
         });
-        const { failing, cut } = await readTries((cursor) => api.entries({}, 20, cursor as Cursor | undefined, hookContext), pricedIn(models));
-        availability.request(signal, failing, cut);
-        if (!failing || !signal || api.conversationId !== ROOT_CONVERSATION_ID || !options.modelBack) return undefined;
+        const pages = (cursor: unknown) => api.entries({}, 20, cursor as Cursor | undefined, hookContext);
+        const tries = await readTries(pages, pricedIn(models));
+        availability.request(signal, tries.failing, tries.cut);
+        if (!signal || api.conversationId !== ROOT_CONVERSATION_ID || !options.modelBack) return undefined;
+        const { failing } = await readTries(pages, pricedIn(models), undefined, false);
+        if (!failing) return undefined;
         const now = Date.now();
-        const back = await options.modelBack(failing, now).catch((error: unknown) => {
+        const back = await options.modelBack(failing, now, failing.since !== tries.failing?.since).catch((error: unknown) => {
           options.log("could not write the note about the model's failures", { error: String(error) });
           return undefined;
         });
@@ -591,12 +671,10 @@ export class Agent {
       }),
     });
     const { createGrepToolDefinition, createFindToolDefinition } = await import("@earendil-works/pi-coding-agent");
-    const memoryFolders = () => (options.memory?.enabled() ? options.memory.folders : undefined);
-    const memory = options.memory ? new MemoryPasses({ host: options.memory, sql: options.database, cwd: options.workspace, context, log: options.log }) : undefined;
     const coding = defineExtension({
       name: "coding-tools",
       tools: [
-        defineTool({ ...read, execute: async (args, api, call) => withAgeNote(await read.execute(args, api, call), args.path, memoryFolders(), options.workspace) }),
+        defineTool({ ...read, execute: async (args, api, call) => withAgeNote(await read.execute(args, api, call), args.path, options.memoryFolders?.() ?? [], options.workspace) }),
         createWriteTool(),
         createEditTool(),
         timed(
@@ -608,7 +686,6 @@ export class Agent {
       ],
       hooks: [
         requestHooks,
-        ...(memory ? [memory.counter] : []),
         ...(options.toolPolicy ? [hook(ToolTask, { beforeTool: options.toolPolicy })] : []),
         ...(secrets ? [hook(ToolTask, { afterTool: (_call, result) => secrets.maskResult(result) })] : []),
       ],
@@ -636,6 +713,7 @@ export class Agent {
     const childrenTools = childrenExtension({
       mainModel: () => self().#model,
       childModel: (model) => childModel(models, model),
+      tryHeld: (model) => availability.tryForChild(model.provider, model.modelId),
       held: (model) => availability.refusesChild(model.provider, model.modelId),
       max: () => options.children.max(),
       place: () => options.children.place(),
@@ -649,7 +727,8 @@ export class Agent {
       withdraw: async (submission, conversation = ROOT_CONVERSATION_ID) => {
         await self().#harness.abortSubmission(Number(submission) as SubmissionId, context, conversation);
       },
-      stop: (id) => self().stopChild(id),
+      stop: (id, byApp) => self().stopChild(id, undefined, byApp),
+      leftBy: (child) => self().#leftBy(child),
       activity: (conversation) => self().#activity(conversation),
       interrupt: (child) => self().interruptChild(child),
       settled: (conversation) => self().#releaseScreen(conversation),
@@ -666,12 +745,14 @@ export class Agent {
       afterFailed: (reporter) => agent?.crashTests.afterChildFailure?.(reporter),
     });
     const tasks = childrenTools.extension;
+    const appCalls = new AppCalls();
     const childExtensions = { add: [child], remove: [bot] };
     const registry = createRegistry();
     registry.install(fitImages);
     registry.install(coding);
     registry.install(bot);
     registry.install(tasks);
+    registry.install(defineExtension({ name: "app-calls", tasks: [appCalls.task] }));
     registry.install(child);
     registry.install(codemode);
     let servers = mcp();
@@ -683,12 +764,11 @@ export class Agent {
       for (const extension of next) registry.install(extension);
       servers = next;
     });
-    if (memory) registry.install(memory.extension);
 
     harness = await Harness.open(
       storage,
       {
-        models: environments.wrap(retentions.wrap(warming ? warming.wrap(availability.wrap(models)) : availability.wrap(models))),
+        models: environments.wrap(retentions.wrap(warming ? warming.wrap(watched) : watched)),
         identity: POTS_IDENTITY,
         registry,
         settings: {
@@ -707,7 +787,7 @@ export class Agent {
           get compaction() {
             const main = agent ? agent.#model : modelRef(options.model);
             const set = options.compaction();
-            const policy = compactionFor(models, main, set);
+            const policy = compactionFor(models, main, set, modelRef(options.ownModel?.() ?? options.model));
             const others = new Set(children.flatMap((child) => (child.model !== undefined && child.model !== `${main.provider}/${main.modelId}` ? [child.model] : [])));
             if (others.size === 0) return policy;
             return { ...policy, modelOverrides: Object.fromEntries([...others].map((model) => [model, compactionFor(models, modelRef(model), set)])) };
@@ -715,30 +795,32 @@ export class Agent {
         },
         env: () => (options.scopes ? options.scopes.env({ cwd: options.workspace, shellEnv: options.shellEnv }) : new NodeExecutionEnv({ cwd: options.workspace, shellEnv: options.shellEnv })),
         ...(options.telemetry ? { telemetry: options.telemetry } : {}),
-        onReport: (report) => options.log("pi report", { type: report.kind, error: String(report.error) }),
+        onReport: (report) => {
+          options.log("pi report", { type: report.kind, error: String(report.error) });
+          if (report.kind === "storage_failed" && agent) agent.#failure = report.error instanceof Error ? report.error : new Error(String(report.error));
+        },
       },
       context,
     );
-    const model = modelRef(options.model);
-    const root = await harness.root(context, { agent: { model, thinkingLevel: options.thinking } });
-    await root.configure({ model, thinkingLevel: options.thinking, cwd: options.workspace }, context);
+    const root = await harness.root(context, { agent: { model: modelRef(options.model), thinkingLevel: options.thinking } });
+    const before = (await harness.snapshot(AgentDoc, ROOT_CONVERSATION_ID, context))?.model;
+    const kept = (await harness.snapshot(StandInDoc, ROOT_CONVERSATION_ID, context))?.now;
+    const standIn = kept && options.standIn?.(kept);
+    await root.configure({ cwd: options.workspace }, context);
     agent = new Agent(options, harness, root, outputs);
+    if (before) agent.#model = before;
     agent.#background = background;
     agent.#warming = warming;
     agent.#retentions = retentions;
     agent.#childExtensions = childExtensions;
     agent.#startChild = childrenTools.start;
+    agent.#appCalls = appCalls;
     agent.#childModel = (model) => routineChildModel(models, model);
-    if (memory) {
-      memory.attach(harness, root);
-      memory.beforePass = () => agent?.crashTests.beforeMemoryPass?.();
-      agent.#memory = memory;
-    }
     await agent.#watchRun();
     await agent.#watchInbox();
     await agent.#watchChildren((list) => (children = list));
     await agent.#holdUnfinishedStops();
-    await agent.#configureChildren();
+    await agent.configure(standIn?.model ?? options.model, standIn?.thinking ?? options.thinking, standIn && kept);
     return agent;
   }
 
@@ -749,11 +831,6 @@ export class Agent {
     const left = await this.#harness.snapshot(BackgroundCommandsDoc, ROOT_CONVERSATION_ID, context);
     for (const task of Object.keys(left?.commands ?? {})) void this.#tellEnd(task, true);
     for (const stop of this.#unfinishedStops.splice(0)) await this.#finishStop(stop);
-    await this.#memory?.recover();
-    if (this.#memory && this.#runInputs === undefined) {
-      const at = await lastAnswer(this.#root, context);
-      if (at !== undefined) this.#memory.queue(at);
-    }
   }
 
   async #holdUnfinishedStops(): Promise<void> {
@@ -804,10 +881,7 @@ export class Agent {
       // A pi-durable observer may not await or call the Session: https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/src/types.ts#L1147-L1148
       queueMicrotask(() => {
         try {
-          if (ended) {
-            if (!this.#background.screenRuns()) this.#releaseScreen(String(ROOT_CONVERSATION_ID));
-            void this.#remember(ended);
-          }
+          if (ended && !this.#background.screenRuns()) this.#releaseScreen(String(ROOT_CONVERSATION_ID));
           if (changed) for (const listener of this.#runListeners) listener(inputs);
         } catch (error) {
           this.#options.log("a run change failed", { error: String(error) });
@@ -867,6 +941,10 @@ export class Agent {
     }
   }
 
+  get failure(): Error | undefined {
+    return this.#failure;
+  }
+
   backgroundCommands(): RunningCommand[] {
     return this.#background.running();
   }
@@ -888,22 +966,13 @@ export class Agent {
     return () => observation.detach();
   }
 
-  async #remember(inputs: readonly string[]): Promise<void> {
-    if (!this.#memory || this.#closing) return;
-    try {
-      let at: number | undefined;
-      for (const id of inputs) {
-        const record = await (await this.#harness.submission(Number(id) as SubmissionId, context))?.status(context);
-        if (record?.type === "input" && record.status === "done" && (at === undefined || record.answer > at)) at = record.answer;
-      }
-      if (at !== undefined && !this.#closing) this.#memory.queue(at);
-    } catch (error) {
-      if (!this.#closing) this.#options.log("could not start the memory pass", { error: String(error) });
-    }
+  tidied(): Promise<Tidied | undefined> {
+    return this.#root.commit(lastTidied, context);
   }
 
-  async readFiles(): Promise<Set<string>> {
-    return readPaths((await this.#root.context(context)).messages, this.#options.workspace);
+  async shownAt(section: string): Promise<number | undefined> {
+    const { messages } = await this.#root.context(context);
+    return messages.findLast((message) => message.role === "system" && message.sections?.[section] !== undefined)?.timestamp;
   }
 
   async #watchChildren(changed: (children: readonly ChildInfo[]) => void): Promise<void> {
@@ -916,6 +985,7 @@ export class Agent {
         .sort((a, b) => a.startedAt - b.startedAt);
       this.#children = list;
       changed(list);
+      for (const listener of this.#childrenListeners) listener();
     });
   }
 
@@ -952,6 +1022,19 @@ export class Agent {
       this.#options.log("could not read what a child does", { conversation: String(conversation), error: String(error) });
       return undefined;
     }
+  }
+
+  async tools(): Promise<AppTool[]> {
+    this.#options.mcp?.reload();
+    await this.#options.mcp?.ready("api()", undefined);
+    const { callable } = await this.#root.agent(context);
+    return callable.map(appTool);
+  }
+
+  async callTool(request: string, name: string, args: JsonObject): Promise<JsonValue> {
+    this.#options.mcp?.reload();
+    await this.#options.mcp?.ready(name, undefined);
+    return this.#appCalls.call(this.#harness, request, name, args, context);
   }
 
   async interruptChild(child: ChildInfo): Promise<string> {
@@ -1004,16 +1087,17 @@ export class Agent {
     }, context);
   }
 
-  async stopChild(id: string, by?: string): Promise<string> {
+  async stopChild(id: string, by?: string, byApp = false): Promise<string> {
     const found = await this.#root.commit(async (tx) => {
       const state = await tx.doc(Children, ROOT_CONVERSATION_ID);
       const record = Object.hasOwn(state.children, id) ? state.children[id] : undefined;
       if (!record || (by !== undefined && record.parent !== by)) return undefined;
+      if (byApp && record.stoppedAt === undefined) record.stoppedByApp = true;
       const records = [record, ...descendants(state, id).map((below) => state.children[below]!)].filter((each) => !each.stopFinished);
       for (const each of records) {
         for (const reporter of stopOf(state, each).live) {
           const submission = await tx.submissionByRequest(each.conversationId, `child:${reporter}`);
-          if (submission?.type === "input" && submission.status === "done") keepAnswer(each, submission.answer, Date.now());
+          if (submission?.type === "input" && submission.status === "done") keepAnswer(each, submission.answer);
         }
       }
       const stops = records.map((each) => {
@@ -1022,7 +1106,7 @@ export class Agent {
         delete each.since;
         return { marked, ...stopOf(state, each) };
       });
-      await endWaits(tx, records);
+      if (!this.#options.scopes) await endWaits(tx, records);
       return { title: record.title, stops };
     }, context);
     if (!found) return `No child ${id}${by === undefined ? "" : " of yours"}.`;
@@ -1032,6 +1116,21 @@ export class Agent {
     if (found.stops[0]?.id !== id) return `${id} ("${found.title}") was stopped before.`;
     const below = found.stops.slice(1).map((stop) => stop.id);
     return `Stopped ${id} ("${found.title}")${below.length > 0 ? ` and the children it started: ${below.join(", ")}` : ""}. Nothing comes back from ${below.length > 0 ? "them" : "it"}.`;
+  }
+
+  async #leftBy(child: string): Promise<string | undefined> {
+    const scopes = this.#options.scopes;
+    if (!scopes) return undefined;
+    let text: string;
+    try {
+      const left = await scopes.leftBy(child);
+      if (left.length === 0) return undefined;
+      text = scopeList(left, "Its commands left these running, each in its systemd scope:");
+    } catch (error) {
+      this.#options.log("could not check what a child left running", { child, error: String(error) });
+      text = `Pots could not check what its commands left running: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`;
+    }
+    return this.#options.secrets?.mask(text) ?? text;
   }
 
   async #finishStop(stop: Stop): Promise<void> {
@@ -1044,9 +1143,13 @@ export class Agent {
     await (await this.#harness.conversation(stop.conversationId, context))?.abort(context);
     await this.#withdrawFailures(stop);
     this.#releaseScreen(String(stop.conversationId));
+    const left = stop.live.length > 0 ? await this.#leftBy(stop.id) : undefined;
     await this.#root.commit(async (tx) => {
-      const record = (await tx.doc(Children, ROOT_CONVERSATION_ID)).children[stop.id];
-      if (record) record.stopFinished = true;
+      const state = await tx.doc(Children, ROOT_CONVERSATION_ID);
+      const record = state.children[stop.id];
+      if (!record || record.stopFinished) return;
+      await finishChild(tx, state, record, left, Date.now());
+      record.stopFinished = true;
     }, context);
   }
 
@@ -1077,18 +1180,19 @@ export class Agent {
     return "refused" in found ? found.refused : undefined;
   }
 
-  async startChild(routine: string, brief: string, choice: RoutineChildChoice = {}): Promise<{ id: string } | { refused: string } | { working: string }> {
+  async startChild(who: { routine: string } | { tidy: true }, brief: string, choice: RoutineChildChoice = {}): Promise<{ id: string } | { refused: string } | { working: string }> {
     const start = this.#startChild;
     const check = this.#childModel;
     if (!start || !check) throw new Error("the agent is still starting");
     const chosen = choice.model ?? undefined;
     const model = chosen === undefined ? this.#model : await check(chosen).then((found) => ("refused" in found ? found : found.model));
     const thinking = (choice.thinking ?? DEFAULT_CHILD_THINKING) as Thinking;
+    const names = "routine" in who ? { title: who.routine, from: `routine ${who.routine}` } : { title: "tidy", from: "Pots" };
     const started = await this.#root.commit(
-      (tx) => start(tx, { title: routine, brief, from: `routine ${routine}`, routine, ...(chosen === undefined ? {} : { chosen }), model, thinking }, Date.now()),
+      (tx) => start(tx, { ...names, ...who, brief, ...(chosen === undefined ? {} : { chosen }), model, thinking }, Date.now()),
       context,
     );
-    if ("stopped" in started) throw new Error("a routine's child has no parent");
+    if ("stopped" in started) throw new Error("a child that Pots starts has no parent");
     if ("held" in started) return { refused: started.held };
     if (!("full" in started)) return started;
     return { refused: `${started.full.length} children work now, as many as the cap (settings.maxChildren in bot.json)` };
@@ -1096,11 +1200,13 @@ export class Agent {
 
   async stopChildren(by?: string): Promise<string[]> {
     const results: string[] = [];
-    const live = new Set(this.#children.flatMap((child) => (child.stoppedAt === undefined ? [child.id] : [])));
+    const byId = new Map(this.#children.map((child) => [child.id, child]));
+    const above = (child: ChildInfo) => (child.parent === undefined ? undefined : byId.get(child.parent));
     for (const child of this.#children) {
-      if (!live.has(child.id)) continue;
-      if (by === undefined ? child.parent && live.has(child.parent) : child.parent !== by) continue;
-      results.push(await this.stopChild(child.id, by));
+      if (!isWorking(child)) continue;
+      let up = above(child);
+      while (up && up.id !== by && !isWorking(up)) up = above(up);
+      if (up?.id === by) results.push(await this.stopChild(child.id));
     }
     return results;
   }
@@ -1111,11 +1217,9 @@ export class Agent {
     this.#disposeView?.();
     this.#disposeChildren?.();
     this.#disposeInbox?.();
-    const passes = this.#memory?.close();
     try {
       await this.#background.close();
       await this.#harness.close(context);
-      await passes;
     } finally {
       this.#releaseScreen();
       await this.#options.mcp?.close();
@@ -1134,7 +1238,7 @@ export class Agent {
     id: string;
     text: string;
     steer: boolean;
-    data?: JsonValue;
+    data?: JsonObject;
     caller?: TelemetrySpan | undefined;
     command?: string;
     tell?: (told: Told) => string | undefined;
@@ -1149,7 +1253,7 @@ export class Agent {
       content: input.text,
       requestId: input.id,
       whenBusy: input.steer ? ("steer" as const) : ("followUp" as const),
-      entry: { kind: "bot.wake", ...(input.data === undefined ? {} : { data: input.data }) },
+      entry: { kind: WAKE_ENTRY, data: { ...input.data, wake: input.id } },
     };
     const caller = input.caller ? withTelemetry(input.caller, context) : context;
     const { command, tell } = input;
@@ -1163,7 +1267,7 @@ export class Agent {
               if (tell && (await tx.submissionByRequest(ROOT_CONVERSATION_ID, input.id)) === undefined) {
                 const doc = await tx.doc(ToldDoc, ROOT_CONVERSATION_ID);
                 const told: Told = {};
-                for (const fact of ["release", "ran"] as const) {
+                for (const fact of TOLD) {
                   const kept = doc[fact];
                   if (!kept) continue;
                   const carrier = await tx.submissionByRequest(ROOT_CONVERSATION_ID, kept.by);
@@ -1171,7 +1275,7 @@ export class Agent {
                   else told[fact] = kept.value;
                 }
                 const news = tell(told);
-                for (const fact of ["release", "ran"] as const) {
+                for (const fact of TOLD) {
                   const value = told[fact];
                   if (value !== undefined && value !== doc[fact]?.value) doc[fact] = { value, by: input.id };
                 }
@@ -1232,6 +1336,22 @@ export class Agent {
     return last !== undefined && last.role !== "assistant";
   }
 
+  async openWakes(): Promise<string[]> {
+    const wakes: string[] = [];
+    let cursor: Cursor | undefined;
+    do {
+      const page = await this.#root.entries({}, 20, cursor, context);
+      for (const entry of page.items) {
+        const wake = entry.kind === WAKE_ENTRY ? (entry.data as { wake?: unknown } | undefined)?.wake : undefined;
+        if (typeof wake === "string") wakes.unshift(wake);
+        const message = AssistantEntry.is(entry) ? entry.model?.[0] : undefined;
+        if (message?.role === "assistant" && closesWakes(message)) return wakes;
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return wakes;
+  }
+
   async waitingInputs(): Promise<string[]> {
     const inbox = await this.#harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, context);
     return [...(this.#runInputs ?? []), ...(inbox?.items ?? []).flatMap((item) => (item.mode === "write" ? [] : [String(item.id)]))];
@@ -1265,8 +1385,22 @@ export class Agent {
     }
   }
 
+  onChildrenChange(listener: () => void): void {
+    this.#childrenListeners.add(listener);
+  }
+
   onRunChange(listener: (inputs: readonly string[] | undefined) => void): void {
     this.#runListeners.add(listener);
+  }
+
+  async page(): Promise<{ from: number; to: number }> {
+    const page = await this.#options.database.get<{ from: number; to: number }>(
+      `SELECT coalesce((SELECT max(id) FROM pi_entries WHERE conversation_id = ?1 AND head IS NOT NULL AND json_extract(record, '$.kind') = 'pi.reset'),
+         (SELECT min(id) FROM pi_entries WHERE conversation_id = ?1), 0) AS "from",
+         coalesce((SELECT max(id) FROM pi_entries WHERE conversation_id = ?1), 0) AS "to"`,
+      ROOT_CONVERSATION_ID,
+    );
+    return page!;
   }
 
   async turnPage(handoff: string): Promise<void> {
@@ -1317,17 +1451,33 @@ export class Agent {
     };
   }
 
-  async configure(model: string, thinking: Thinking): Promise<void> {
+  async configure(model: string, thinking: Thinking, standIn?: StandIn): Promise<void> {
     await requireChatModel(this.#models, model);
+    const from = `${this.#model.provider}/${this.#model.modelId}`;
     this.#model = modelRef(model);
     this.#thinking = thinking;
     this.#warming?.cancel();
-    await this.#root.configure({ model: this.#model, thinkingLevel: thinking }, context);
+    await this.#root.commit(async (tx) => {
+      await configure(tx, ROOT_CONVERSATION_ID, { model: this.#model, thinkingLevel: thinking });
+      const kept = await tx.doc(StandInDoc, ROOT_CONVERSATION_ID);
+      if (standIn) kept.now = structuredClone(standIn);
+      else delete kept.now;
+      if (from !== model) await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: MODEL_SWITCH_ENTRY, data: { from, to: model, ...(standIn ? { why: standIn.why } : {}) } });
+    }, context);
     await this.#configureChildren();
   }
 
   async contextStatus(): Promise<ContextStatus> {
-    const window = this.#models.getModel(this.#model.provider, this.#model.modelId)?.contextWindow ?? DEFAULT_WINDOW;
+    const own = modelRef(this.#options.ownModel?.() ?? this.#options.model);
+    return { used: await this.contextUsed(), ...limitsOf(this.#models, this.#model, compactionFor(this.#models, this.#model, this.#options.compaction(), own)) };
+  }
+
+  compactAt(model: string): number {
+    const ref = modelRef(model);
+    return limitsOf(this.#models, ref, compactionFor(this.#models, ref, this.#options.compaction())).compactAt;
+  }
+
+  async contextUsed(): Promise<number> {
     const messages: readonly Message[] = (await this.#root.context(context)).messages;
     let index = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1339,13 +1489,11 @@ export class Agent {
     }
     let used = index >= 0 ? calculateContextTokens((messages[index] as Extract<Message, { role: "assistant" }>).usage) : 0;
     for (const message of messages.slice(index + 1)) used += PI_ESTIMATE_UNDERCOUNT * estimateMessageTokens(message);
-    if (index < 0) {
+    if (index < 0 && !messages.some((message) => message.role === "system")) {
       const parts = await Promise.all(this.#options.sections.map(async (part) => (await part.render()) ?? ""));
       used += PI_ESTIMATE_UNDERCOUNT * estimateMessageTokens({ role: "user", content: parts.join("\n\n"), timestamp: 0 });
     }
-    const policy = compactionFor(this.#models, this.#model, this.#options.compaction());
-    const compactAt = window - policy.reserveTokens - (policy.backgroundTokens > 0 ? policy.backgroundTokens : 0);
-    return { used, window, compactAt };
+    return used;
   }
 }
 
@@ -1360,18 +1508,31 @@ function stopOf(state: Readonly<ChildrenState>, record: Readonly<ChildRecord>): 
 
 const requestSignal = (api: object) => (api as { signal?: AbortSignal }).signal;
 
+function closesWakes(message: AssistantMessage): boolean {
+  if (message.stopReason === "stop" || message.stopReason === "length") return true;
+  return message.stopReason === "error" && !isRetryableAssistantError(message) && !carriesOn(endedBy(message.errorMessage ?? ""));
+}
+
 function pricedIn(models: Models): (message: AssistantMessage) => boolean {
   return (message) => priced(models.getModel(message.provider, message.model));
 }
 
-function compactionFor(models: Models, ref: ModelRef, set: Compaction): Required<Compaction> {
-  const window = models.getModel(ref.provider, ref.modelId)?.contextWindow ?? DEFAULT_WINDOW;
+const windowOf = (models: Models, ref: ModelRef) => models.getModel(ref.provider, ref.modelId)?.contextWindow ?? DEFAULT_WINDOW;
+
+function compactionFor(models: Models, ref: ModelRef, set: Compaction, own = ref): Required<Compaction> {
+  const larger = windowOf(models, ref) - windowOf(models, own);
+  const window = larger > 0 ? windowOf(models, own) : windowOf(models, ref);
   const fit = (tokens: number) => Math.min(tokens, Math.floor(window * MAX_WINDOW_SHARE));
   return {
-    reserveTokens: set.reserveTokens ?? fit(RESERVE_TOKENS),
+    reserveTokens: (set.reserveTokens ?? fit(RESERVE_TOKENS)) + Math.max(0, larger),
     keepRecentTokens: set.keepRecentTokens ?? fit(DEFAULT_COMPACTION_POLICY.keepRecentTokens),
     backgroundTokens: set.backgroundTokens ?? fit(DEFAULT_COMPACTION_POLICY.backgroundTokens),
   };
+}
+
+function limitsOf(models: Models, ref: ModelRef, policy: Required<Compaction>): { window: number; compactAt: number } {
+  const window = windowOf(models, ref);
+  return { window, compactAt: window - policy.reserveTokens - Math.max(0, policy.backgroundTokens) };
 }
 
 async function requireChatModel(models: Models, model: string, signal?: AbortSignal): Promise<void> {

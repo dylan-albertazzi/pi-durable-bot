@@ -5,13 +5,13 @@ import { join } from "node:path";
 import type { Screen, ScreenLeases } from "../agent/screen.ts";
 import type { VncSetting } from "../bot/definition.ts";
 import { CLAIM_LINE, removeClaim, writeSecrets } from "../core/env-file.ts";
-import { addMissingColumns, type Sql } from "../core/sql.ts";
+import type { Sql } from "../core/sql.ts";
 import type { Print } from "../gateway/config.ts";
 import type { OwnVnc } from "../windows/ultravnc.ts";
 import type { StatusFacts } from "../bot/status-facts.ts";
 import { BotChats } from "./chat.ts";
 import { BotDesktop } from "./desktop.ts";
-import { folderVersion, identity, listPageNames, pageFolder, pageNameProblem } from "./files.ts";
+import { folderVersion, identity, listPageNames, pageFolder, pageNameProblem, withoutDevice } from "./files.ts";
 import { type LinkWakes, Links, newToken } from "./links.ts";
 import { BotLogins, type LoginOptions } from "./login.ts";
 
@@ -48,11 +48,6 @@ CREATE TABLE IF NOT EXISTS bot_secret_links (
   claim TEXT
 );
 `;
-
-const ADDED_COLUMNS = [
-  ["bot_page_links", "folder", "TEXT"],
-  ["bot_secret_links", "claim", "TEXT"],
-] as const;
 
 const DAY_MS = 86_400_000;
 export const PAGE_DAYS = 30;
@@ -113,7 +108,8 @@ export interface SecretView {
   readonly state: "open" | "used" | "expired";
 }
 
-export type SecretResult = "saved" | "used" | "expired" | "missing" | { readonly problem: string };
+export type SecretProblem = "empty" | { readonly control: string };
+export type SecretResult = "saved" | "used" | "expired" | "missing" | { readonly problem: SecretProblem };
 
 export interface PageListing {
   pages: {
@@ -185,7 +181,6 @@ export class BotPages {
 
   static async open(options: BotPagesOptions): Promise<BotPages> {
     await options.sql.exec(SCHEMA);
-    await addMissingColumns(options.sql, ADDED_COLUMNS);
     const desktop = await BotDesktop.open({
       sql: options.sql,
       dir: options.dir,
@@ -245,8 +240,7 @@ export class BotPages {
         await tx.run("UPDATE bot_page_links SET revoked_at = ? WHERE page = ? AND revoked_at IS NULL", now, page);
         return;
       }
-      await tx.run("UPDATE bot_page_links SET folder = ? WHERE page = ? AND revoked_at IS NULL AND folder IS NULL", current, page);
-      await tx.run("UPDATE bot_page_links SET revoked_at = ? WHERE page = ? AND revoked_at IS NULL AND folder != ?", now, page, current);
+      await tx.run("UPDATE bot_page_links SET revoked_at = ? WHERE page = ? AND revoked_at IS NULL AND substr(folder, instr(folder, ':')) != ?", now, page, withoutDevice(current));
     });
     return current;
   }
@@ -564,11 +558,11 @@ function validPerson(person: string | undefined): string | null {
   return person;
 }
 
-function valuesProblem(keys: readonly string[], form: URLSearchParams): string | undefined {
+function valuesProblem(keys: readonly string[], form: URLSearchParams): SecretProblem | undefined {
   for (const key of keys) {
     const value = form.get(key)?.trim();
-    if (!value) return "Fill in every value.";
-    if (/[\u0000-\u001f\u007f]/.test(value)) return `The value of ${key} has a line break or another control character; paste it again.`;
+    if (!value) return "empty";
+    if (/[\u0000-\u001f\u007f]/.test(value)) return { control: key };
   }
   return undefined;
 }

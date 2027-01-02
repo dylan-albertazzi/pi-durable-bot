@@ -5,8 +5,10 @@ import { basename, isAbsolute, join } from "node:path";
 import { pipeline, Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Address, ChannelAdapter, ChannelConfig, ChannelEnv, ChannelSink, FileInfo, Happening, PersonInfo, PlaceInfo, SentMessage, WorkingSign } from "../../core/channel.ts";
+import { type Address, type ChannelAdapter, type ChannelConfig, type ChannelEnv, type ChannelSink, type FileInfo, type Happening, NotSent, type PersonInfo, type PlaceInfo, type SentMessage, type WorkingSign } from "../../core/channel.ts";
 import { expandHome, writeState } from "../../core/env-file.ts";
+import { download, request, within } from "../../core/request.ts";
+import { ask } from "../ask.ts";
 import { VERSION } from "../../core/version.ts";
 
 /*
@@ -105,7 +107,7 @@ export function createChannel(config: ChannelConfig, env: ChannelEnv, cdn = DEFA
   return new WeChatChannel(config.id, secretsFile(config), cdn, env, waitScale);
 }
 
-class WeChatError extends Error {
+class WeChatError extends NotSent {
   readonly code: number | undefined;
 
   constructor(what: string, code: number | undefined, errmsg: string | undefined, extra = "") {
@@ -116,6 +118,7 @@ class WeChatError extends Error {
 
 class WeChatChannel implements ChannelAdapter {
   readonly id: string;
+  readonly retriesItself = true;
   readonly #secrets: string;
   readonly #cdn: string;
   readonly #waitScale: number;
@@ -152,17 +155,21 @@ class WeChatChannel implements ChannelAdapter {
     this.#stopping = stopping;
     this.#readLogin();
     this.#sink = sink;
+    let lost: string | undefined;
     try {
       const started = (await this.#post("msg/notifystart", {}, { timeoutMs: LIGHT_MS, signal: stopping.signal })) as Answer;
-      if (loginEnded(started)) throw new Error(loginEndedText(this.#secrets));
       const code = failure(started);
-      if (code !== undefined) sink.log("WeChat did not take notifystart", { ret: code, errmsg: started.errmsg ?? "" });
+      if (loginEnded(started)) {
+        lost = loginEndedText(this.#secrets);
+        this.#pausedUntil = Date.now() + LOGIN_PAUSE_MS;
+      } else if (code !== undefined) sink.log("WeChat did not take notifystart", { ret: code, errmsg: started.errmsg ?? "" });
     } catch (error) {
-      if (stopping.signal.aborted || (error instanceof Error && error.message.startsWith("WeChat ended"))) throw error;
+      if (stopping.signal.aborted) throw error;
       sink.log("WeChat did not answer notifystart", { error: error instanceof Error ? error.message : String(error) });
     }
     if (stopping.signal.aborted) throw new Error(`channel ${this.id} stopped while it started`);
-    this.#polling = this.#poll(sink, stopping.signal);
+    if (lost !== undefined) sink.connection({ state: "dropped", reason: lost });
+    this.#polling = this.#poll(sink, stopping.signal, lost);
   }
 
   #readLogin(): void {
@@ -199,8 +206,12 @@ class WeChatChannel implements ChannelAdapter {
     await this.#post("msg/notifystop", {}, { timeoutMs: 3_000 }).catch(() => {});
   }
 
-  async #poll(sink: ChannelSink, signal: AbortSignal): Promise<void> {
+  async #poll(sink: ChannelSink, signal: AbortSignal, lost: string | undefined): Promise<void> {
     let failures = 0;
+    const dropped = (reason: string) => {
+      if (reason !== lost) sink.connection({ state: "dropped", reason });
+      lost = reason;
+    };
     let timeout = POLL_MS;
     const pause = async (ms: number) => {
       for (const until = Date.now() + ms * this.#waitScale; Date.now() < until && !signal.aborted; ) {
@@ -208,6 +219,7 @@ class WeChatChannel implements ChannelAdapter {
         if (this.#newLogin(sink)) return;
       }
     };
+    await pause(this.#pausedUntil - Date.now());
     while (!signal.aborted) {
       this.#newLogin(sink);
       if (this.#announce) {
@@ -224,13 +236,15 @@ class WeChatChannel implements ChannelAdapter {
       } catch (error) {
         if (signal.aborted) return;
         failures++;
-        sink.log("getting WeChat messages failed", { error: error instanceof Error ? error.message : String(error) });
+        dropped(error instanceof Error ? error.message : String(error));
+        sink.log("getting WeChat messages failed", { error: lost });
         await pause(failures >= 3 ? 30_000 : 2_000);
         continue;
       }
       if (typeof answer.longpolling_timeout_ms === "number" && answer.longpolling_timeout_ms > 0) timeout = Math.min(answer.longpolling_timeout_ms, 120_000);
       if (loginEnded(answer)) {
         this.#pausedUntil = Date.now() + LOGIN_PAUSE_MS;
+        dropped(loginEndedText(this.#secrets));
         sink.log(loginEndedText(this.#secrets), { retryInMinutes: LOGIN_PAUSE_MS / 60_000 });
         await pause(LOGIN_PAUSE_MS);
         continue;
@@ -238,6 +252,7 @@ class WeChatChannel implements ChannelAdapter {
       const code = failure(answer);
       if (code !== undefined) {
         failures++;
+        dropped(new WeChatError("getupdates", code, answer.errmsg).message);
         sink.log("WeChat did not give messages", { ret: code, errmsg: answer.errmsg ?? "" });
         await pause(failures >= 3 ? 30_000 : 2_000);
         continue;
@@ -256,6 +271,8 @@ class WeChatChannel implements ChannelAdapter {
         if (moved) writeState(this.#stateFile, next);
         this.#state = next;
         failures = 0;
+        if (lost !== undefined) sink.connection({ state: "back", replayed: true });
+        lost = undefined;
         if (!moved && Date.now() - asked < 1_000) await pause(1_000);
       } catch (error) {
         if (signal.aborted) return;
@@ -265,8 +282,6 @@ class WeChatChannel implements ChannelAdapter {
       }
     }
   }
-
-  async backfill(): Promise<void> {}
 
   owns(address: Address): boolean {
     return address.startsWith(`${this.id}:`);
@@ -304,9 +319,9 @@ class WeChatChannel implements ChannelAdapter {
     const m = raw.message;
     const fromMe = raw.source === "sent" || m.message_type === MESSAGE_TYPE_BOT || (this.#botId !== undefined && m.from_user_id === this.#botId);
     const user = (fromMe ? m.to_user_id : m.from_user_id) ?? "";
-    if (!user) return [];
-    const place: PlaceInfo = { address: this.place(user), kind: "dm" };
     const at = m.create_time_ms ?? receivedAt;
+    if (!user) return [{ kind: "other", at, fromMe, text: "message", raw: m }];
+    const place: PlaceInfo = { address: this.place(user), kind: "dm" };
     const id = messageId(m);
     const author = fromMe ? (this.me ?? { address: this.person(m.from_user_id || "bot"), bot: true }) : { address: this.person(user), bot: false };
     if (m.delete_time_ms) {
@@ -370,7 +385,7 @@ class WeChatChannel implements ChannelAdapter {
 
   async send(to: Address, text: string, sendId: string): Promise<SentMessage> {
     const refused = this.checkText(to, text);
-    if (refused) throw new Error(refused);
+    if (refused) throw new NotSent(refused);
     const user = this.#userOf(to);
     const client = `pots-${createHash("sha256").update(sendId).digest("hex").slice(0, 32)}`;
     const message = await this.#sendMessage({ to_user_id: user, client_id: client, item_list: [{ type: ITEM.text, text_item: { text } }] });
@@ -426,16 +441,13 @@ class WeChatChannel implements ChannelAdapter {
     return { ...sent, message_id: String(answer.message_id), create_time_ms: Date.now() };
   }
 
-  async findSent(): Promise<SentMessage | undefined> {
-    return undefined;
-  }
-
   async react(): Promise<void> {
     throw new Error("WeChat's ClawBot chat has no reactions");
   }
 
   readonly working: WorkingSign = {
     every: 5_000,
+    where: (at) => this.place(this.#userOf(at)),
     show: async (at, signal) => {
       const user = this.#userOf(at);
       const ticket = await this.#ticket(user, signal);
@@ -477,7 +489,7 @@ class WeChatChannel implements ChannelAdapter {
     const items: WxItem[] = [];
     for (const item of msg.item_list) items.push(await this.#withUpload(item, user));
     const sent = await this.#sendMessage({ ...msg, item_list: items });
-    await this.#sink?.receive(`message:${sent.message_id}`, { source: "sent", message: sent } satisfies Raw).catch((error: unknown) => this.#sink?.log("sent message not stored", { error: String(error) }));
+    await this.#sink?.store(`message:${sent.message_id}`, { source: "sent", message: sent } satisfies Raw).catch((error: unknown) => this.#sink?.log("sent message not stored", { error: String(error) }));
     return { ret: 0, message_id: sent.message_id, msg: sent };
   }
 
@@ -509,7 +521,7 @@ class WeChatChannel implements ChannelAdapter {
     const body = Buffer.concat([cipher.update(plain), cipher.final()]);
     let param: string | null = null;
     for (let attempt = 1; !param; attempt++) {
-      const response = await fetch(target, { method: "POST", headers: { "content-type": "application/octet-stream" }, body, signal: AbortSignal.timeout(120_000) });
+      const response = await request(target, { method: "POST", headers: { "content-type": "application/octet-stream" }, body, signal: within(120_000) });
       param = response.ok ? response.headers.get("x-encrypted-param") : null;
       if (param) break;
       const why = response.headers.get("x-error-message") ?? `HTTP ${response.status}`;
@@ -528,7 +540,7 @@ class WeChatChannel implements ChannelAdapter {
     let response: Response;
     for (let hops = 0; ; hops++) {
       if (!this.#trusted(url)) throw new Error(`not a file on WeChat's CDN: ${url}`);
-      response = await fetch(url, { signal, redirect: "manual" });
+      response = await download("WeChat's CDN", url, API_MS, { signal, redirect: "manual" });
       const location = response.headers.get("location");
       if (response.status < 300 || response.status >= 400 || !location) break;
       if (hops === 3) throw new Error("WeChat's CDN redirected too often");
@@ -552,12 +564,10 @@ class WeChatChannel implements ChannelAdapter {
   }
 
   async #post(path: string, body: Record<string, unknown>, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
-    if (!this.#token || !this.#base) throw new Error(`channel ${this.id} is not started`);
-    if (Date.now() < this.#pausedUntil && path !== "getupdates" && !path.startsWith("msg/")) throw new Error(loginEndedText(this.#secrets));
-    const signals = [AbortSignal.timeout(options.timeoutMs ?? API_MS), ...(options.signal ? [options.signal] : [])];
-    let response: Response;
-    try {
-      response = await fetch(`${this.#base}/ilink/bot/${path}`, {
+    if (!this.#token || !this.#base) throw new NotSent(`channel ${this.id} is not started`);
+    if (Date.now() < this.#pausedUntil && path !== "getupdates" && !path.startsWith("msg/")) throw new NotSent(loginEndedText(this.#secrets));
+    return ask({ platform: "WeChat", what: path, changes: !path.startsWith("get"), ms: options.timeoutMs ?? API_MS, channel: this.id, signal: options.signal }, async ({ send, unclear }) => {
+      const response = await send(`${this.#base}/ilink/bot/${path}`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -568,16 +578,15 @@ class WeChatChannel implements ChannelAdapter {
           "iLink-App-ClientVersion": CLIENT_VERSION,
         },
         body: JSON.stringify({ ...body, base_info: { channel_version: CHANNEL_VERSION, bot_agent: BOT_AGENT } }),
-        signal: AbortSignal.any(signals),
       });
-    } catch (error) {
-      if (options.signal?.aborted) throw error;
-      throw new Error(`WeChat ${path}: ${String((error as { cause?: unknown }).cause ?? error)}`);
-    }
-    const text = await response.text();
-    if (!response.ok) throw new Error(`WeChat ${path}: HTTP ${response.status}${text ? `: ${text.slice(0, 300)}` : ""}`);
-    if (!text.trim()) throw new Error(`WeChat ${path}: an empty answer`);
-    return JSON.parse(text.replace(/"(message_id|msg_id|svr_id)"(\s*:\s*)(-?\d+)/g, '"$1"$2"$3"'));
+      const text = await response.text();
+      if (!response.ok) {
+        const error = new NotSent(`WeChat ${path}: HTTP ${response.status}${text ? `: ${text.slice(0, 300)}` : ""}`);
+        throw response.status >= 400 && response.status < 500 ? error : unclear(error);
+      }
+      if (!text.trim()) throw unclear(new NotSent(`WeChat ${path}: an empty answer`));
+      return JSON.parse(text.replace(/"(message_id|msg_id|svr_id)"(\s*:\s*)(-?\d+)/g, '"$1"$2"$3"'));
+    });
   }
 }
 

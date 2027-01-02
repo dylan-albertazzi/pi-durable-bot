@@ -4,14 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AuthInteraction, envApiKeyAuth, fauxAssistantMessage, fauxProvider, type OAuthCredential, type Provider } from "@earendil-works/pi-ai";
 import { CredentialSynchronizationError, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodePath from "@effect/platform-node/NodePath";
+import { Cause, Effect, Exit, Layer } from "effect";
+import { TestTerminal } from "effect/testing";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Database, openDatabase } from "../src/agent/agent.ts";
 import { PageHost, QUICK_TUNNEL_LOGIN_NOTE } from "../src/pages/host.ts";
 import { LOGIN_MINUTES, LOGIN_UNOPENED_MS, type LoginState, loginTimes, optionsForAnotherDevice } from "../src/pages/login.ts";
 import { BotPages } from "../src/pages/store.ts";
+import { aiChoices } from "../src/agent/ai-choices.ts";
 import { Availability } from "../src/agent/availability.ts";
+import { signIn, usable } from "../src/cli/ai.ts";
+import { words } from "../src/cli/words.ts";
 import { KeyRefused, tryingKeys } from "../src/agent/models.ts";
 import { waitFor } from "./support/gateway.ts";
+import { TEST_MS, WAIT_MS } from "./support/limits.ts";
 import { recordWakes } from "./support/wakes.ts";
 
 const PUBLIC = "https://pages.example.test";
@@ -91,6 +99,7 @@ function providers(site: FakeSite): Provider[] {
           interaction.notify({ type: "auth_url", url: "https://fake.example/authorize?challenge=c1&state=state-1", instructions: "Sign in, then paste the code." });
           interaction.notify({ type: "info", message: "Help", links: [{ url: "javascript:alert(1)", label: "bad" }, { url: "https://fake.example/help", label: "Help page" }] });
           const input = await interaction.prompt({ type: "manual_code", message: "Paste the code:", placeholder: "code#state" });
+          if (input === "offline") await fetch("http://127.0.0.1:1/");
           if (input !== site.code) throw new Error(`Token exchange failed: {"error":"invalid_grant","echo":"${input}"}`);
           return credential("paste-token");
         },
@@ -228,7 +237,7 @@ const stateOf = async (f: Fixture, path: string, cookie: string, after?: number)
 
 async function until(f: Fixture, path: string, cookie: string, check: (state: LoginState) => boolean, what: string): Promise<LoginState> {
   let state = await stateOf(f, path, cookie);
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + WAIT_MS;
   while (!check(state)) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(state)}`);
     state = await stateOf(f, path, cookie, state.version);
@@ -335,12 +344,10 @@ describe("login pages", { timeout: 60_000 }, () => {
     expect(code.login!.events).toContainEqual({ type: "device_code", userCode: "WXYZ-1234", verificationUri: "https://fake.example/device", expiresAt: f.state.now + 900_000 });
     const polled = await until(f, path, cookie, (state) => state.login?.events.some((event) => event.type === "progress" && /\(3\)/.test(event.message)) === true, "pi's polls");
     expect(polled.login!.events.filter((event) => event.type === "progress")).toHaveLength(1);
-    const asking = Date.now();
-    loginTimes.waitMs = 300;
+    loginTimes.waitMs = TEST_MS;
     try {
       f.site.approved = true;
       const done = await until(f, path, cookie, (state) => state.login === undefined && (state.outcomes?.length ?? 0) > 0, "the outcome");
-      expect(Date.now() - asking).toBeLessThan(5_000);
       expect(done.outcomes).toEqual([{ ok: true, provider: "fake-device", name: "Fake Device", way: "oauth", replaced: false, model: "fake-device/fake-device-small", models: 2 }]);
     } finally {
       loginTimes.waitMs = 20_000;
@@ -549,6 +556,88 @@ describe("an API key typed in pots login's terminal", () => {
   });
 });
 
+describe("pots login with an API key that pi saved but could not synchronize", () => {
+  it("says it is signed in, as the login page does", async () => {
+    const dir = temp();
+    const models = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json"), refreshOnCreate: false });
+    for (const provider of providers(new FakeSite())) models.registerNativeProvider(provider);
+    const login = models.login.bind(models);
+    models.login = async (provider, type, interaction, options) => {
+      const saved = await login(provider, type, interaction, options);
+      throw new CredentialSynchronizationError(provider, "login", saved, { cause: new Error("models did not refresh") });
+    };
+    const offered = await aiChoices(models, words(), false);
+    const said: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => void said.push(args.join(" ")));
+    try {
+      await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          for (let n = 0; n < offered.ready.length + offered.subscriptions.length + 1; n++) yield* TestTerminal.inputKey("down");
+          yield* TestTerminal.inputKey("enter");
+          yield* TestTerminal.inputKey("enter");
+          for (let n = 0; n < offered.apiKey.findIndex((item) => item.id === "fake-key"); n++) yield* TestTerminal.inputKey("down");
+          yield* TestTerminal.inputKey("enter");
+          yield* TestTerminal.inputText("sk-good-1");
+          yield* TestTerminal.inputKey("enter");
+          yield* TestTerminal.endInput;
+          yield* signIn(models);
+        }).pipe(Effect.provide(Layer.mergeAll(TestTerminal.layer(), NodeFileSystem.layer, NodePath.layer))),
+      );
+    } finally {
+      log.mockRestore();
+    }
+    expect(said).toContain(words().signInDone);
+    expect(said.join("\n")).not.toContain("synchroniz");
+    expect((await models.getAuth("fake-key"))?.auth.apiKey).toBe("sk-good-1");
+  });
+
+  it("says that the key is saved and what failed when its models cannot be read, and pots login ends without a crash", async () => {
+    const dir = temp();
+    const models = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json"), refreshOnCreate: false });
+    for (const provider of providers(new FakeSite())) {
+      const unread: Provider["auth"] = {
+        apiKey: {
+          ...provider.auth.apiKey!,
+          check: async ({ credential }) => {
+            if (credential) throw new Error("the model list did not load");
+            return undefined;
+          },
+        },
+      };
+      models.registerNativeProvider(provider.id === "fake-key" ? { ...provider, auth: unread } : provider);
+    }
+    const offered = await aiChoices(models, words(), false);
+    const said: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => void said.push(args.join(" ")));
+    let exit: Exit.Exit<void, unknown>;
+    try {
+      exit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          for (let n = 0; n < offered.ready.length + offered.subscriptions.length + 1; n++) yield* TestTerminal.inputKey("down");
+          yield* TestTerminal.inputKey("enter");
+          yield* TestTerminal.inputKey("enter");
+          for (let n = 0; n < offered.apiKey.findIndex((item) => item.id === "fake-key"); n++) yield* TestTerminal.inputKey("down");
+          yield* TestTerminal.inputKey("enter");
+          yield* TestTerminal.inputText("sk-good-1");
+          yield* TestTerminal.inputKey("enter");
+          yield* TestTerminal.endInput;
+          yield* signIn(models);
+        }).pipe(Effect.provide(Layer.mergeAll(TestTerminal.layer(), NodeFileSystem.layer, NodePath.layer))),
+      );
+    } finally {
+      log.mockRestore();
+    }
+    expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(false);
+    const [saved] = words().modelsUnread(true, "\0").split("\0");
+    expect(said).toContain(words().signInDone);
+    expect(said.filter((text) => text.includes(saved!) && text.includes("the model list did not load"))).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(dir, "auth.json"), "utf8"))["fake-key"]).toEqual({ type: "api_key", key: "sk-good-1" });
+    const listed = await Effect.runPromiseExit(usable(models));
+    expect(Exit.isFailure(listed) && Cause.hasDies(listed.cause)).toBe(false);
+    expect(Exit.isFailure(listed) && (Cause.squash(listed.cause) as Error).message).toContain("the model list did not load");
+  });
+});
+
 describe("an API key typed on a gateway's login or setup page", () => {
   it("is tried with the provider itself while Pots holds the provider's model: a refused key is not written, and the hold stays", async () => {
     const dir = temp();
@@ -612,6 +701,18 @@ describe("login pages under load and with odd keys", { timeout: 60_000 }, () => 
     }
   });
 
+  it("tries a key with $ or ! with the provider as it was typed, and stores it so pi reads back the same key", async () => {
+    const typed = "sk-pay$day!x";
+    const complete = f.models.completeSimple.bind(f.models);
+    f.models.completeSimple = async (model, context, options) =>
+      options?.apiKey === undefined || options.apiKey === typed
+        ? complete(model, context, options)
+        : fauxAssistantMessage("", { stopReason: "error", errorMessage: '401 {"error":{"message":"Incorrect API key provided"}}' });
+    const { path, cookie } = await started(f);
+    expect((await signInKey(path, cookie, typed)).outcomes!.at(-1)).toMatchObject({ ok: true, provider: "fake-key" });
+    expect((await f.models.getAuth("fake-key"))?.auth.apiKey).toBe(typed);
+  });
+
   it("never saves a key the provider refuses, leaves the login before it as it was, says so, and wakes nobody", async () => {
     const { path, cookie } = await started(f);
     const auth = join(f.dir, "auth.json");
@@ -632,6 +733,18 @@ describe("login pages under load and with odd keys", { timeout: 60_000 }, () => 
     expect(f.woke).toHaveLength(1);
     expect(JSON.stringify(await stateOf(f, path, cookie))).not.toContain("sk-");
     expect((await http(f, "POST", `${path}done`, { body: {}, cookie })).json).toEqual({ ok: true, signedIn: 1 });
+  });
+
+  it("says when this computer cannot connect to the provider, so the page can say what to do", async () => {
+    const { path, cookie } = await started(f);
+    const signIn = async (code: string, outcomes: number) => {
+      await http(f, "POST", `${path}login`, { body: { provider: "fake-paste", way: "oauth" }, cookie });
+      const asked = await until(f, path, cookie, (state) => state.login?.question?.type === "manual_code", "the code question");
+      await http(f, "POST", `${path}answer`, { body: { question: asked.login!.question!.id, value: code }, cookie });
+      return (await until(f, path, cookie, (state) => state.outcomes?.length === outcomes, "the outcome")).outcomes!.at(-1);
+    };
+    expect(await signIn("offline", 1)).toMatchObject({ ok: false, noConnection: true, error: "fetch failed" });
+    expect(await signIn("wrong", 2)).not.toHaveProperty("noConnection");
   });
 
   it("saves a key whose try fails for another reason, and says why", async () => {
@@ -716,10 +829,7 @@ describe("login pages under load and with odd keys", { timeout: 60_000 }, () => 
     expect((await http(f, "POST", `${path}login`, { body: { provider: "fake-key", way: "api_key" }, cookie })).json).toEqual({ ok: true });
     const asked = await until(f, path, cookie, (state) => state.login?.question?.type === "secret", "the key question");
     await http(f, "POST", `${path}answer`, { body: { question: asked.login!.question!.id, value: "sk-slow" }, cookie });
-    for (const deadline = Date.now() + 10_000; (await f.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM bot_logins"))!.n === 0; ) {
-      if (Date.now() > deadline) throw new Error("timed out waiting for the login's row");
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await waitFor(async () => (await f.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM bot_logins"))!.n > 0, { what: "the login's row" });
     f.state.now += LOGIN_MINUTES * 60_000 + 1;
     await f.pages.login.checkExpiry();
     expect(f.woke.map((wake) => wake.note).join("\n")).not.toContain("nobody signed in");
@@ -754,10 +864,7 @@ describe("login pages under load and with odd keys", { timeout: 60_000 }, () => 
     expect((await http(f, "POST", `${path}login`, { body: { provider: "fake-key", way: "api_key" }, cookie })).json).toEqual({ ok: true });
     const asked = await until(f, path, cookie, (state) => state.login?.question?.type === "secret", "the key question");
     await http(f, "POST", `${path}answer`, { body: { question: asked.login!.question!.id, value: "sk-listed-later" }, cookie });
-    for (const deadline = Date.now() + 3_000; (await f.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM bot_logins"))!.n === 0; ) {
-      if (Date.now() > deadline) throw new Error("timed out waiting for the login's row while pi lists");
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await waitFor(async () => (await f.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM bot_logins"))!.n > 0, { what: "the login's row while pi lists" });
     expect(saved).toBe(true);
     f.state.now += LOGIN_MINUTES * 60_000 + 1;
     await f.pages.login.checkExpiry();

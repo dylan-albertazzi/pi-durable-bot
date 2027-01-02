@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import MailComposer from "nodemailer/lib/mail-composer";
 import type { ParsedMail } from "mailparser";
-import type { Address, AutomaticLine, ChannelAdapter, ChannelConfig, ChannelEnv, ChannelSink, FileInfo, Happening, PersonInfo, SentMessage } from "../../core/channel.ts";
+import { type Address, type AutomaticLine, beforePost, type ChannelAdapter, type ChannelConfig, type ChannelEnv, type ChannelSink, type FileInfo, type Happening, NotSent, type PersonInfo, type SentMessage, Unclear } from "../../core/channel.ts";
 import { expandHome, writeState } from "../../core/env-file.ts";
 import { AgentMail, type AgentMailHosts, agentMailHosts } from "./agentmail.ts";
 import { Imap, type Inbox, type Fetched, type Server } from "./imap.ts";
@@ -147,6 +147,7 @@ function bare(messageId: string): string {
 
 class EmailChannel implements ChannelAdapter {
   readonly id: string;
+  readonly retriesItself = true;
   readonly #settings: Settings;
   readonly #env: ChannelEnv;
   readonly #resolver: Resolver | undefined;
@@ -204,8 +205,13 @@ class EmailChannel implements ChannelAdapter {
     }
     let first: { resolve: () => void; reject: (error: unknown) => void } | undefined;
     const connected = new Promise<void>((resolve, reject) => (first = { resolve, reject }));
+    let lost: string | undefined;
     this.#watching = imap.watch(
-      (inbox) => this.#pull(inbox),
+      async (inbox) => {
+        await this.#pull(inbox);
+        if (lost !== undefined) sink.connection({ state: "back", replayed: true });
+        lost = undefined;
+      },
       stopping.signal,
       () => {
         first?.resolve();
@@ -218,7 +224,10 @@ class EmailChannel implements ChannelAdapter {
           stopping.abort();
           return;
         }
-        sink.log("email: reading INBOX failed; trying again", { error: errorText(error) });
+        const reason = errorText(error);
+        if (reason !== lost) sink.connection({ state: "dropped", reason });
+        lost = reason;
+        sink.log("email: reading INBOX failed; trying again", { error: reason });
       },
     );
     void this.#watching.then(() => first?.reject(new Error(`channel ${this.id} stopped while it started`)));
@@ -259,8 +268,6 @@ class EmailChannel implements ChannelAdapter {
     this.#listening = undefined;
     await Promise.all(watching);
   }
-
-  async backfill(): Promise<void> {}
 
   async #pull(inbox: Inbox): Promise<void> {
     if (this.#kept.uidValidity === undefined) {
@@ -459,7 +466,7 @@ class EmailChannel implements ChannelAdapter {
     const ownId = this.#ownId(sendId);
     if ("email" in target) {
       const address = plainAddress(target.email);
-      if (!address) throw new Error(`${to} is not one email address.`);
+      if (!address) throw new NotSent(`${to} is not one email address.`);
       const lines = text.trim().split("\n");
       const subject = lines[0]!.replace(/^#+\s*|^subject\s*[:：]\s*/i, "").trim();
       const rest = lines.slice(1).join("\n").trim();
@@ -468,10 +475,10 @@ class EmailChannel implements ChannelAdapter {
         this.#deliver({ to: [{ address }], cc: [], subject, text: rest || text.trim(), messageId: ownId, sendId, conversation }),
       );
     }
-    if (!line) throw new Error((await this.checkText(to, text))!);
+    if (!line) throw new NotSent((await this.checkText(to, text))!);
     return this.#inTurn(target.conversation, async () => {
-      const answer = await this.#autoReplyTo(line.answering);
-      if ("why" in answer) throw new Error(`No automatic reply to ${line.answering}: ${answer.why}.`);
+      const answer = await beforePost(() => this.#autoReplyTo(line.answering));
+      if ("why" in answer) throw new NotSent(`No automatic reply to ${line.answering}: ${answer.why}.`);
       return this.#autoReply(answer, text, ownId, sendId);
     });
   }
@@ -576,8 +583,8 @@ class EmailChannel implements ChannelAdapter {
       ...(out.attachments?.length ? { attachments: out.attachments } : {}),
       date: new Date(),
     } as ConstructorParameters<typeof MailComposer>[0]);
-    const source = await composer.compile().build();
-    if (!this.#imap || !this.#smtp) throw new Error(`channel ${this.id} is not started`);
+    const source = await beforePost(() => composer.compile().build());
+    if (!this.#imap || !this.#smtp) throw new NotSent(`channel ${this.id} is not started`);
     await this.#sink?.sending(this.place(out.conversation));
     const recipients = [...out.to, ...out.cc, ...(out.bcc ?? [])].map((each) => each.address);
     const { serverId, refused } = await this.#imap.send(this.#smtp, source, { from: settings.address, to: recipients });
@@ -619,7 +626,7 @@ class EmailChannel implements ChannelAdapter {
       sentAs = legacy;
       source = await this.#imap.findSent(since, { messageId: legacy, field: ["x-pots-send-id", sendId] });
     }
-    if (!source) return undefined;
+    if (!source) throw new Unclear("the Sent folder does not have the email");
     const { mail: found } = await readMail(source, Date.now(), this.#resolver, true);
     const target = this.#parse(to);
     const known = this.#kept.ids[found.id]?.[0] ?? this.#kept.ids[sentAs]?.[0];
@@ -729,7 +736,7 @@ class EmailChannel implements ChannelAdapter {
       }),
     );
     const mail = (sent.raw as Raw).mail;
-    await this.#sink?.receive(`call:${mail.id}`, sent.raw).catch((error: unknown) => this.#sink?.log("email: sent email not stored", { error: errorText(error) }));
+    await this.#sink?.store(`call:${mail.id}`, sent.raw).catch((error: unknown) => this.#sink?.log("email: sent email not stored", { error: errorText(error) }));
     return {
       message: sent.message,
       place: sent.place,

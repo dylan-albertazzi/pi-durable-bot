@@ -1,11 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { terminalPerson } from "../channels/terminal/index.ts";
 import { writeState } from "../core/env-file.ts";
 import { BOTS_DIR } from "../core/home.ts";
 import type { Language } from "../core/language.ts";
-import { BOT_ID, DEFAULT_JUDGE } from "./definition.ts";
+import { lingerCommand } from "../core/linger.ts";
+import { BOT_ID, botPaths, DEFAULT_JUDGE } from "./definition.ts";
 
 export interface NewBot {
   id: string;
@@ -21,6 +22,15 @@ const GREETING: Record<Language, { name: string; firstQuestion: string }> = {
   zh: { name: "Simplified Chinese", firstQuestion: "我们简单聊聊吧：你希望我帮你做些什么？" },
   pt: { name: "Brazilian Portuguese", firstQuestion: "Vamos conversar um pouco: o que você quer que eu faça por você?" },
 };
+
+const MAX_NAME = 80;
+
+export function nameProblem(name: string): string | undefined {
+  if (!name) return "Give it a name.";
+  if (name.length > MAX_NAME) return `The name is longer than ${MAX_NAME} characters.`;
+  if (/[\u0000-\u001f\u007f]/.test(name)) return "The name must be on one line.";
+  return undefined;
+}
 
 export function idFor(name: string, botsDir: string = BOTS_DIR): string {
   const base = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|-+$/g, "") || "bot";
@@ -86,11 +96,11 @@ export function firstWake(bot: { id: string; about?: string }, maker: Maker, oth
   if (w) lines.push(`${page ? `They set you up in ${w.name}` : `This computer is set to ${w.name}`}: talk to ${them} in it until they write in another language.`);
   lines.push(
     bot.about
-      ? `${subject} described you in one sentence: "${bot.about}". Write your AGENTS.md and responsibilities.md from it, and refine them as you learn more.`
+      ? `${subject} described you in one sentence: "${bot.about}". Put that sentence into your AGENTS.md as it is. Write your responsibilities.md from it, and refine that as you learn more.`
       : `${subject} did not say yet what you are for: you learn it after the setup.`,
   );
   lines.push(
-    `First finish your setup with ${them}, before other work. It has 2 steps: screen access, then the chat app. ${byBot ? `Say hello in your terminal channel, which ${maker.name} passes on; then` : "Say hello there in a line or two; then"} start the first step, and after each step say what is left. When they ask something else, answer it in a line or two and come back to the current step in the same message; do the rest of it after the setup. Keep the setup's checklist in notes.md: the steps done and left, and what they asked for on the way. Update it after each step, and read it when they come back after a break.`,
+    `First finish your setup with ${them}, before other work. It has 2 steps: screen access, then the chat app. ${byBot ? `Say hello in your terminal channel, which ${maker.name} passes on; then` : "Say hello there in a line or two; then"} start the first step, and after each step say what is left. When they ask something else, answer it in a line or two and come back to the current step in the same message; do the rest of it after the setup. Keep in notes.md one line for each step that is left and for each thing they asked for on the way, and read it when they come back after a break.`,
   );
   lines.push(
     `Do the setup's work yourself, also in the browser on this computer, with the sign-ins it has: that ${them} chose an app is their consent, so you allow and approve what it asks of them. Ask ${them} only for what needs them, such as a sign-in you cannot do or a code that comes to their phone. When a step waits on ${them}, or they stop answering, and nothing happens for a while, remind them once${byBot ? `, through ${maker.name}` : " in your terminal channel"}: which step waits on them${byBot ? "" : page ? `, and that pots chat ${page === "local" ? "--browser" : "--link"} (or pots chat) brings them back` : ", and that pots chat brings them back"}. When they come back, go on from that step.`,
@@ -115,7 +125,7 @@ export function firstWake(bot: { id: string; about?: string }, maker: Maker, oth
     `In a group you hear every message, also those that do not mention you, and speak only when you should: tell ${them} so in a line. Then, as part of this step, set up your judge, unless your bot.json names one already: a decision model that reads each group message first and wakes you only for those about your work. Call it a decision model and recommend Jev; Google and OpenAI have decision models too. Take one that their login brings, if pots login --list shows a judge. Else recommend Jev 1.13 Free on OpenCode (opencode/jev-1.13-free), free for a limited time: with their OK, make them an OpenCode account (it needs no card; the Google account in their browser can sign them up) and an API key for pi's opencode provider. The key ends after 90 days by default: give it a longer life if the console lets you, or replace it before it ends. If they do not want an account, use main: your own model decides.`,
   );
   lines.push(
-    `When the setup is done, ask ${them} in the chat app${w ? `: "${w.firstQuestion}"` : " what they want you to do for them."} Then do it: connect what you need for it in the way you find best, by yourself as in the setup, and finish one thing for them right away. Write what you learn about them and your work in your AGENTS.md and responsibilities.md.`,
+    `When the setup is done, ask ${them} in the chat app${w ? `: "${w.firstQuestion}"` : " what they want you to do for them."} Then do it: connect what you need for it in the way you find best, by yourself as in the setup, and finish one thing for them right away. What they say you are for, and how they want you to be, goes into your AGENTS.md in their words; write your responsibilities.md from it.`,
   );
   lines.push(
     `If this computer has two or more AI providers signed in, or a coding agent's command line such as Claude Code or Codex, then also ask ${them} in plain words whether they want particular ones for particular work; they can skip it. Write what they say in your AGENTS.md.`,
@@ -123,15 +133,24 @@ export function firstWake(bot: { id: string; about?: string }, maker: Maker, oth
   return lines.join("\n");
 }
 
+export function withLogoutNote(firstWake: string, command = lingerCommand()): string {
+  if (command === undefined) return firstWake;
+  return `${firstWake.trimEnd()}\nPots stops, and you with it, when ${userInfo().username} logs out of this computer, as when they close SSH, and it does not start at boot: lingering is off for that account. An administrator (root) turns it on, once, with: ${command}. Ask for it in your hello, and say that you stay on once you see that it is on.`;
+}
+
 export function createBot(bot: NewBot, botsDir: string = BOTS_DIR): string {
   if (!BOT_ID.test(bot.id)) throw new Error(`bad bot ID ${JSON.stringify(bot.id)}: use lowercase letters, digits, "_" and "-"`);
+  const name = bot.name.trim();
+  const problem = nameProblem(name);
+  if (problem) throw new Error(problem);
   const dir = join(botsDir, bot.id);
   if (existsSync(join(dir, "bot.json"))) throw new Error(`${dir} already has a bot.json`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  rmSync(botPaths(dir).definitionError, { force: true });
   writeFileSync(join(dir, "responsibilities.md"), bot.about ? `${bot.about}\n` : "");
   writeFileSync(join(dir, "notes.md"), "");
   if (bot.firstWake) writeFileSync(join(dir, "first-wake.md"), bot.firstWake);
-  const definition = { name: bot.name, model: bot.model, thinking: "medium", judge: bot.judge ?? DEFAULT_JUDGE, channels: [{ id: "terminal", type: "terminal" }] };
+  const definition = { name, model: bot.model, thinking: "medium", judge: bot.judge ?? DEFAULT_JUDGE, channels: [{ id: "terminal", type: "terminal" }] };
   writeState(join(dir, "bot.json"), definition, 2);
   return dir;
 }

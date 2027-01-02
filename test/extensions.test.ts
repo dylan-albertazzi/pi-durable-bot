@@ -6,16 +6,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, describe, expect, it } from "vitest";
 import { startFakeModel } from "./support/fake-model.ts";
-import { BOT, TestGateway, waitFor } from "./support/gateway.ts";
+import { BOT, environmentWith, pause, TestGateway, waitFor } from "./support/gateway.ts";
+import { NpmRegistry } from "./support/npm-registry.ts";
 
 const POTS = fileURLToPath(new URL("../src/cli/pots.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "pots-extensions-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-function providerExtension(file: string, provider: string): void {
-  writeFileSync(
-    file,
-    `export default function (pi: any) {
+const providerCode = (provider: string) => `export default function (pi: any) {
   pi.registerProvider(${JSON.stringify(provider)}, {
     name: ${JSON.stringify(provider)},
     baseUrl: "http://127.0.0.1:9/v1",
@@ -24,9 +22,9 @@ function providerExtension(file: string, provider: string): void {
     models: [{ type: "chat", id: "m1", name: "m1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 }],
   });
 }
-`,
-  );
-}
+`;
+
+const providerExtension = (file: string, provider: string) => writeFileSync(file, providerCode(provider));
 
 async function run(home: string, piDir: string): Promise<{ stdout: string; stderr: string }> {
   return await promisify(execFile)(process.execPath, [POTS, "login", "--list"], {
@@ -124,20 +122,51 @@ describe("pi extensions for Pots", { timeout: 60_000 }, () => {
       const settings = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>) : {};
       writeFileSync(file, JSON.stringify({ ...settings, extensions: ["./extensions/late.ts"] }));
       await waitFor(() => gateway.output.some((line) => line.message === "pi extension loaded" && JSON.stringify(line.providers) === JSON.stringify(["late-ext"])), {
-        timeout: 20_000,
         what: "the gateway to load the extension",
       });
 
       const definition = join(gateway.botDir, "bot.json");
       writeFileSync(definition, JSON.stringify({ ...JSON.parse(readFileSync(definition, "utf8")), model: "late-ext/m1" }, null, 2));
-      await waitFor(() => gateway.output.some((line) => line.bot === BOT && line.message === "definition applied" && line.model === "late-ext/m1"), { timeout: 20_000, what: "the new model" });
+      await waitFor(() => gateway.output.some((line) => line.bot === BOT && line.message === "definition applied" && line.model === "late-ext/m1"), { what: "the new model" });
       expect(gateway.output.some((line) => line.message === "applying bot.json failed")).toBe(false);
       gateway.say("general", "alice", "are you there?");
-      await waitFor(() => gateway.sent().some((record) => record.text?.startsWith("ack:") === true), { timeout: 20_000, what: "the answer" });
+      await waitFor(() => gateway.sent().some((record) => record.text?.startsWith("ack:") === true), { what: "the answer" });
       expect(model.requests.some((request) => request.model === "m1")).toBe(true);
     } finally {
       await gateway.dispose();
       await model.close();
+    }
+  });
+
+  it("a gateway on Windows gets what a test sets in place of the same variable in other letters", () => {
+    const own = { NPM_CONFIG_CACHE: "the computer's", PATH: "p" };
+    expect(environmentWith({ npm_config_cache: "the test's", GONE: undefined }, own, "win32")).toEqual({ PATH: "p", npm_config_cache: "the test's" });
+    expect(environmentWith({ npm_config_cache: "the test's", PATH: undefined }, own, "linux")).toEqual({ NPM_CONFIG_CACHE: "the computer's", npm_config_cache: "the test's" });
+  });
+
+  it("loads an npm extension in the gateway and in a pots command that starts while the gateway installs it", async () => {
+    const npm = await NpmRegistry.start([
+      { name: "npm-ext", dependencies: { "npm-ext-part": "1.0.0" }, files: { "extensions/index.js": `import "npm-ext-part";\n${providerCode("npm-ext").replace(": any", "")}` } },
+      { name: "npm-ext-part", files: { "index.js": "export {};\n" } },
+    ]);
+    const model = await startFakeModel();
+    const env = { npm_config_registry: npm.url, npm_config_cache: join(root, "npm-cache"), TEST_EXTENSION_KEY: "key" };
+    const gateway = new TestGateway({ model, env });
+    try {
+      await gateway.start();
+      const part = npm.hold("npm-ext-part");
+      writeFileSync(join(gateway.home, "settings.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(gateway.home, "settings.json"), "utf8")), extensions: ["npm:npm-ext"] }));
+      await waitFor(part.asked, { what: "the gateway's install" });
+      const list = gateway.run(["login", "--list"], { env: { ...env, PI_CODING_AGENT_DIR: join(gateway.home, "pi") } });
+      await Promise.race([list, pause(8_000)]);
+      part.release();
+      expect((await list).stdout).toContain("npm-ext/m1");
+      await waitFor(() => gateway.output.some((line) => /pi extension/.test(String(line.message))), { what: "the gateway to load the extension" });
+      expect(gateway.output.filter((line) => /pi extension/.test(String(line.message)))).toMatchObject([{ message: "pi extension loaded", providers: ["npm-ext"] }]);
+    } finally {
+      await gateway.dispose();
+      await model.close();
+      await npm.close();
     }
   });
 });

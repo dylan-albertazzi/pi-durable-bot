@@ -12,7 +12,7 @@ import { folderSection, logSection, type PromptFacts, workSection } from "../src
 import { findShell } from "../src/windows/admin.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
-const SKILLS = ["desktop-page", "discord-channel", "email-channel", "feishu-channel", "pages", "slack-channel", "teams-channel", "telegram-channel", "wechat-channel", "whatsapp-channel"];
+const SKILLS = ["desktop-page", "discord-channel", "email-channel", "feishu-channel", "imessage-channel", "meetings", "pages", "slack-channel", "teams-channel", "telegram-channel", "wechat-channel", "whatsapp-channel"];
 const PI_SKILLS = ["pots-setup"];
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pots-skills-")));
 
@@ -275,12 +275,13 @@ describe("the prompt", () => {
     const paths = botPaths(join(awkward, "bots", "ada"));
     mkdirSync(paths.dir, { recursive: true });
     const db = new DatabaseSync(paths.db);
-    db.exec("CREATE TABLE messages (n INTEGER); INSERT INTO messages VALUES (42)");
+    db.exec("CREATE TABLE gw_messages (at INTEGER, address TEXT, place TEXT, thread TEXT, person TEXT, text TEXT); INSERT INTO gw_messages VALUES (1, 'test:#a/1', 'test:#a', NULL, 'test:@ana', 'the first'), (2, 'test:#b/2', 'test:#b', NULL, 'test:@ana', 'the second')");
     db.close();
     const example = logSection({ ...facts, paths }).split("\n").find((line) => line.trimStart().startsWith("node -e "))!;
-    const read = inBash(example.replace("SELECT ...", "SELECT n FROM messages"));
+    const read = inBash(example.replace("<address>", "test:#b/2"));
     expect(read.stderr).toBe("");
-    expect(read.stdout).toContain("n: 42");
+    expect(read.stdout).toContain("text: 'the second'");
+    expect(read.stdout).not.toContain("the first");
   });
 
   it("writes pots in full so that a shell runs it also when the path has a space, a quote, a $ and a backslash", () => {
@@ -316,6 +317,14 @@ describe("the prompt", () => {
     expect(workSection(facts)).toContain("Your actions need no approval, with one exception: before an action, make sure whether it may cost money; if it may, get the person's OK on what it costs, and do the work yourself up to the payment. There, stop: show them the amount and what it will be paid with, and pay only once they confirm.");
     expect(workSection(facts)).toContain("Looking something up, measuring or drafting needs no OK");
     expect(workSection(facts)).toContain("When you need them, ask once, first in your message, and go on with the rest.");
+  });
+
+  it("names the repository of the Pots that runs, and lets the bot fix Pots itself and send the fix after its person agrees", () => {
+    const { repository } = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")) as { repository: { url: string } };
+    const work = workSection(facts);
+    expect(work).toContain(`- Pots is open source (${repository.url.replace(/^git\+/, "").replace(/\.git$/, "")}). When something goes wrong and the cause is in Pots itself`);
+    expect(work).toContain("Then ask the person who runs Pots here whether to send the fix to Pots as a pull request");
+    expect(work).toContain("Send it only after they agree.");
   });
 
   it("says how to run a command as administrator: sudo, or on Windows pots admin, and that programs there can be in the user's folder", () => {

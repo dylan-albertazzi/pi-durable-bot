@@ -6,6 +6,7 @@ import WebSocket from "ws";
 import { Reader } from "../src/pages/rfb.ts";
 import { type FakeModel, startFakeModel, wakes } from "./support/fake-model.ts";
 import { pause, TestGateway, waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 import { FakeVnc } from "./support/vnc.ts";
 
 const PUBLIC = "https://pages.example.test";
@@ -234,7 +235,9 @@ describe("desktop pages", { timeout: 120_000 }, () => {
     const english = await http("GET", path, { headers: { "accept-language": "zh-CN", cookie: "pots_lang=en" } });
     expect([english.status, english.body.includes("Handed back to Coworker")]).toEqual([410, true]);
     const portuguese = await http("GET", path, { headers: { "accept-language": "zh-CN", cookie: "pots_lang=pt" } });
-    expect([portuguese.status, portuguese.body.includes("已交还给 Coworker")]).toEqual([410, true]);
+    expect([portuguese.status, portuguese.body.includes("Devolvido para Coworker")]).toEqual([410, true]);
+    const fromBrowser = await http("GET", path, { headers: { "accept-language": "pt-BR" } });
+    expect([fromBrowser.status, fromBrowser.body.includes('<html lang="pt-BR">'), fromBrowser.body.includes("Devolvido para Coworker")]).toEqual([410, true, true]);
     expect(await openSocket(path, cookie)).toBe(410);
   });
 
@@ -287,7 +290,7 @@ describe("desktop pages", { timeout: 120_000 }, () => {
     const other = await FakeVnc.start({ password: PASSWORD, resizable: true, width: 160, height: 100, displays });
     setVnc({ port: other.port, passwordFile: "vnc.env" });
     let made: { status: number | null; stdout: string } = { status: 1, stdout: "" };
-    for (let tries = 0; tries < 40; tries++) {
+    for (const end = Date.now() + WAIT_MS; Date.now() < end; ) {
       made = await gateway.run(["page", "desktop", "--text", "On the other desktop"]);
       if (made.status === 0 && other.connections.length > 0) break;
       if (made.status === 0) await gateway.run(["page", "unlink", (JSON.parse(made.stdout) as Link).link]);

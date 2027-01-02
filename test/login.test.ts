@@ -5,9 +5,10 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { type FakeModel, startFakeModel, wakes } from "./support/fake-model.ts";
 import { TestGateway, waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 
 const PUBLIC = "https://pages.example.test";
 const POTS = fileURLToPath(new URL("../src/cli/pots.ts", import.meta.url));
@@ -81,7 +82,7 @@ const cookieOf = (answer: Answer) => {
 
 async function until(port: number, path: string, cookie: string, check: (state: Record<string, any>) => boolean, what: string): Promise<Record<string, any>> {
   let state = (await http(port, "GET", `${path}state`, { cookie })).json;
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + WAIT_MS;
   while (!check(state)) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(state)}`);
     state = (await http(port, "GET", `${path}state?after=${state.version as number}`, { cookie })).json;
@@ -123,7 +124,7 @@ describe("login pages in a gateway", { timeout: 120_000 }, () => {
     const { state } = await signInWithKey(port, path, "sk-from-the-page");
     expect(state.outcomes).toEqual([{ ok: true, provider: "keyed", name: "keyed", way: "api_key", replaced: false, model: "keyed/answer", models: 1 }]);
     expect(readFileSync(join(gateway.home, "pi", "auth.json"), "utf8")).toContain("sk-from-the-page");
-    await waitFor(() => wakes(model).some((wake) => wake.includes("login page: someone used link G1")), { what: "the bot's wake", timeout: 20_000 });
+    await waitFor(() => wakes(model).some((wake) => wake.includes("login page: someone used link G1")), { what: "the bot's wake" });
     const wake = wakes(model).find((each) => each.includes("login page: someone used link G1"))!;
     expect(wake).toContain("login page: someone used link G1 (made for test:@alice) and signed in to keyed (provider keyed, API key), for every bot and pi on this computer. Usable now: keyed/answer. keyed/answer answered when Pots tried it.");
     expect(JSON.stringify(model.requests)).not.toContain("sk-from-the-page");
@@ -146,7 +147,7 @@ describe("login pages in a gateway", { timeout: 120_000 }, () => {
     expect(asked.login).toMatchObject({ provider: "keyed", replaces: true });
     await gateway.stop();
     await gateway.start();
-    await waitFor(() => wakes(model).some((wake) => wake.includes("login page: Pots restarted")), { what: "the bot's wake", timeout: 20_000 });
+    await waitFor(() => wakes(model).some((wake) => wake.includes("login page: Pots restarted")), { what: "the bot's wake" });
     expect(wakes(model).find((wake) => wake.includes("login page: Pots restarted"))).toContain(
       "login page: Pots restarted while someone was signing in to keyed on link G2 (made for anyone), so that sign-in was lost and the link ended. A new link (pots page login) lets them try again.",
     );
@@ -169,21 +170,40 @@ function freePort(): Promise<number> {
 describe("pots login --link", { timeout: 120_000 }, () => {
   let home: string;
   let child: ChildProcess | undefined;
-  afterAll(() => {
+  afterEach(() => {
     child?.kill("SIGKILL");
     if (home) rmSync(home, { recursive: true, force: true });
   });
 
-  it("serves the login page with no bot, prints the link, waits until Done, and prints what was signed in", async () => {
+  const invalid = "PRIVATE-SETTINGS-CONTENT";
+  it.each([
+    { name: "no proxy", settings: undefined },
+    { name: "a proxy and invalid pi settings", settings: invalid },
+    ...(process.getuid?.() === 0 ? [] : [{ name: "a proxy and read-only pi settings", settings: "{}" }]),
+  ])("signs in on the login page with $name and no bot", async ({ settings }) => {
     home = mkdtempSync(join(tmpdir(), "pots-test-link-"));
     const piDir = join(home, "pi");
+    const file = join(piDir, "settings.json");
     mkdirSync(piDir, { recursive: true });
+    if (settings !== undefined) {
+      writeFileSync(file, settings);
+      if (settings !== invalid) chmodSync(file, 0o444);
+    }
     writeFileSync(join(piDir, "models.json"), JSON.stringify({ providers: {} }));
     addKeyedProvider(piDir, model.url);
     const port = await freePort();
     writeFileSync(join(home, "settings.json"), JSON.stringify({ publicUrl: PUBLIC, pagePort: port }));
     child = spawn(process.execPath, [POTS, "login", "--link", "--provider", "keyed"], {
-      env: { ...process.env, POTS_HOME: home, PI_CODING_AGENT_DIR: piDir, NO_COLOR: "1" },
+      env: {
+        ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(https?|no)_proxy$/i.test(key))),
+        POTS_HOME: home,
+        PI_CODING_AGENT_DIR: piDir,
+        POTS_BOT: undefined,
+        NO_COLOR: "1",
+        LC_ALL: "en_US.UTF-8",
+        https_proxy: settings === undefined ? undefined : "http://user:test-proxy-password@127.0.0.1:9",
+        no_proxy: "127.0.0.1,localhost",
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -191,7 +211,9 @@ describe("pots login --link", { timeout: 120_000 }, () => {
     child.stdout!.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
     child.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
     const exited = new Promise<number | null>((resolve) => child!.once("exit", (code) => resolve(code)));
-    await waitFor(() => /\/g\/[A-Za-z0-9_-]{24}\//.test(stdout), { what: "the link", timeout: 30_000 });
+    const linkPattern = /\/g\/[A-Za-z0-9_-]{24}\//;
+    await waitFor(() => linkPattern.test(stdout) || child!.exitCode !== null, { what: "the link", timeout: 30_000 });
+    expect(stdout, stderr).toMatch(linkPattern);
     const url = /https:\/\/\S+\/g\/[A-Za-z0-9_-]{24}\//.exec(stdout)![0];
     expect(url.startsWith(`${PUBLIC}/g/`)).toBe(true);
     const path = pathOf(url);
@@ -203,7 +225,17 @@ describe("pots login --link", { timeout: 120_000 }, () => {
     expect((await http(port, "POST", `${path}done`, { body: {}, cookie })).json).toEqual({ ok: true, signedIn: 1 });
     expect(await exited).toBe(0);
     child = undefined;
-    expect(stderr).toBe("");
+    if (settings === undefined) {
+      expect(stderr).toBe("");
+    } else {
+      expect(stderr).toContain(`Pots could not save the proxy in ${file}.`);
+      expect(stderr).toContain(settings === invalid ? "not a valid JSON object" : "does not have permission");
+      expect(stderr).toContain("httpProxy");
+      expect(stderr).toContain("https_proxy");
+      expect(stdout + stderr).not.toContain("test-proxy-password");
+      expect(stdout + stderr).not.toContain("PRIVATE-SE");
+      expect(readFileSync(file, "utf8")).toBe(settings);
+    }
     expect(stdout).toContain("someone used link G1 (made for anyone) and signed in to keyed (provider keyed, API key)");
     expect(stdout).toContain("Models (for --model):\n  keyed/answer");
     expect(stdout).not.toContain("sk-link");

@@ -7,7 +7,7 @@
 ## Sub-features
 
 - `setup-consent` `OK, continue` binds the link to this browser; `Cancel` ends it and makes nothing.
-- `setup-ai` lists the AIs (`Ready` first, then subscriptions, `API key`, `Local model`) and tries the chosen model.
+- `setup-ai` lists the AIs (`Ready` first, then subscriptions, `API key`, `Local model`) and tries the chosen model; a refused try shows the provider's words and `Try again`.
 - `setup-name` takes the name; `Bring it to life` makes and starts the bot.
 - `setup-chat` the page becomes `Chat with <name>`, where the bot says hello.
 - `setup-bind` another browser gets `This link is open in another browser`.
@@ -30,7 +30,8 @@ Preconditions:
 - **Consent.** Open a fresh link and press `OK, continue`. Run `verify.ts browser <id> journeys/setup-first-step.ts`. Each engine's `journal.jsonl` has `POST /i/[link]/start` with status 200, and `2-after-continue.png` shows `Step 1 of 2 · Connect an AI`.
 - **Phone width.** Run `verify.ts browser <id> journeys/setup-first-step.ts --width 390 --height 844`. The screenshots in `browser/<engine>-390/` show the consent and step 1 at phone width.
 - **Choose the AI.** In your journey, after consent, choose the run's fake model under `Ready`, then its model under `Which model?`. The page shows `Trying …`, then `… answered`, and `model.jsonl` gets a request at that time.
-- **Name and start.** Fill `What’s your bot’s name?` with `Coworker` and press `Bring it to life`. The page shows `Waking up Coworker…`, then `Chat with Coworker` with the bot's first message. `verify.ts pots <id> status` then has a line `coworker: Coworker, fake/coworker, ...`.
+- **Refused try.** Start the run with a `--script` that fails one model, such as `{fail: {status: 400, message: "quota gone for slowtry"}}` for `request.model === "slowtry"` (and `--model slowtry`). Choose it: the page shows `400: quota gone for slowtry` and `Try again` under it, `gateway.log` has `setup page: the model did not answer` with the model, and `setup_links` has `model_ok` 0 and `model_reason` `400: quota gone for slowtry`.
+- **Name and start.** Fill `What’s your bot’s name?` with `Coworker` and press `Bring it to life`. The page shows `Waking up Coworker…`, then `Chat with Coworker`, with the bot's first message if the model script answers a wake that says `This is your first start`. The default script does not: type a message there, and the bot answers it. `verify.ts pots <id> status` then has a line `coworker: Coworker, fake/coworker, ...`.
 - **Second browser.** In the journey, open the same link in a second `context.browser().newContext()`. That page says `This link is open in another browser`.
 - **Cancel.** With a new link, press `Cancel`. The page says `Setup cancelled`, and `verify.ts pots <id> bot list` lists no bot.
 - **Proof.** The `shot()` of each step, the journal's POST lines and `pots status`. The link's row is in `<home>/setup/setup.sqlite`, table `setup_links` (`state`, `started_at`, `browser`, `ended_at`), not in bot.sqlite. verify.ts lacks a reader for it, so before `down` run `node -e 'const {DatabaseSync}=require("node:sqlite"); console.log(new DatabaseSync(process.argv[1],{readOnly:true}).prepare("SELECT state, started_at, ended_at, local FROM setup_links").all())' <home>/setup/setup.sqlite`.
@@ -41,5 +42,5 @@ Preconditions:
 - Use one link per browser. Make a fresh link for each engine and each journey.
 - Name the bot `Coworker` so its ID is `coworker`. `verify.ts say`, `db`, `wait` and `slack` read only that bot.
 - `pots init` itself, run through `verify.ts pots`, has no terminal. It takes the page path only with `--link`, and verify.ts stops it after 120 seconds while it waits for the page. Use the run's shell (README) for that.
-- Never run `pots init` while the run's gateway is down. It then installs and starts the person's real `pots.service`.
+- Run `pots init` with the run's gateway up. With it down, init first tries to install the service, which the run's `systemctl` refuses. Outside a run's environment it would install and start the person's real `pots.service`.
 - The page speaks the language picked in its language menu, else the browser's (English, Chinese, Brazilian Portuguese). The journey's context is `en-US`. To check the others, pick them in the menu or make a context with another `locale`.

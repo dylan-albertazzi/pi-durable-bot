@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { TestClock } from "effect/testing";
 import type { ChannelSink, Happening } from "../src/core/channel.ts";
 import { Channels } from "../src/gateway/channels.ts";
+import { newestBefore } from "../src/gateway/connections.ts";
 import { Inbox } from "../src/gateway/inbox.ts";
 import { MessageLog } from "../src/gateway/log.ts";
 import { Waker } from "../src/gateway/waker.ts";
@@ -11,12 +12,13 @@ import { advance, MemoryChannel, message, withCore } from "./support/core.ts";
 
 const sink: ChannelSink = {
   receive: async () => {},
-  newestMessage: async () => undefined,
+  store: async () => {},
+  connection: () => {},
+  firstStart: true,
   logged: async () => [],
   sending: async () => {},
   threads: async () => [],
   places: async () => [],
-  lastAlive: () => undefined,
   form: async () => undefined,
   formOpened: async () => {},
   formOpening: async () => undefined,
@@ -115,7 +117,7 @@ describe("inbox", () => {
         yield* press("ordinary");
         yield* inbox.drain;
         yield* advance(3000);
-        const rows = yield* Effect.promise(() => sql.all<{ inbox_event: string; person: string; wake: string; text: string | null }>("SELECT inbox_event, person, wake, text FROM gw_events ORDER BY id"));
+        const rows = yield* Effect.promise(() => sql.all<{ inbox_event: string; person: string; wake: string; text: string | null }>("SELECT inbox_event, person, wake, text FROM gw_events WHERE kind <> 'connection' ORDER BY id"));
         assert.deepStrictEqual(rows.map((row) => [row.inbox_event, row.person, row.wake, row.text]), [
           ["first", "mem:@alice", "interaction", "first"],
           ["later", "mem:@bob", "log", "later"],
@@ -273,7 +275,8 @@ describe("wakeFrom", () => {
         const log = yield* MessageLog;
         yield* say("e3", { place: "general", by: "eve", text: "in a thread of her own", message: "6", thread: "mem:#general/t2" });
         yield* inbox.drain;
-        assert.strictEqual(yield* log.newestMessage("mem:#dm-eve"), "mem:#dm-eve/2");
+        assert.include(yield* log.places("mem"), "mem:#dm-eve");
+        assert.isNumber(yield* Effect.promise(() => newestBefore(sql, "mem:#dm-eve", Date.now())));
         assert.include(yield* log.threads("mem:#general"), "mem:#general/t2");
 
         lists.mem.push("mem:@eve", "mem:#general/t2");
@@ -286,6 +289,38 @@ describe("wakeFrom", () => {
         const raw = yield* Effect.promise(() => sql.all<{ raw: string }>("SELECT raw FROM gw_inbox WHERE event_id = 'e1-later'"));
         assert.deepStrictEqual(raw, [{ raw: "null" }]);
         assert.deepStrictEqual(yield* holding(sql, secret), []);
+      }),
+    ));
+
+  it.effect("keeps of a receipt, an unasked change and an event Pots has no word for, from someone not on the list, who, where, when and the kind, with the platform's name for the last two", () =>
+    withCore({ wakeFrom: { mem: ["mem:@alice"] } }, (recorder, sql) =>
+      Effect.gen(function* () {
+        (yield* Waker).setTarget(recorder.target());
+        const secret = "SECRET-from-eve";
+        const channel = new Scripted((raw) => {
+          const { kind, by } = raw as unknown as { kind: string; by: string };
+          return [{ kind, at: 9, place: { address: "mem:#general", kind: "channel" }, message: "mem:#general/1", person: person(by), fromMe: false, text: kind === "receipt" ? "read" : "doc.comment_added", raw }];
+        });
+        yield* (yield* Channels).connect([channel], () => sink);
+        const inbox = yield* Inbox;
+        yield* inbox.open;
+        for (const kind of ["receipt", "state", "other"]) yield* inbox.receive("mem", `eve-${kind}`, { id: kind, kind, by: "eve", secret });
+        yield* inbox.receive("mem", "alice-other", { id: "a", kind: "other", by: "alice", quote: "please look" });
+        yield* inbox.drain;
+        yield* advance(3_000);
+
+        const kept = { at: 9, place: "mem:#general", person: "mem:@eve", raw: null, wake: "unlisted" };
+        const events = yield* Effect.promise(() => sql.all("SELECT kind, at, place, person, text, raw, wake FROM gw_events WHERE person = 'mem:@eve' ORDER BY id"));
+        assert.deepStrictEqual(events, [
+          { kind: "receipt", text: null, ...kept },
+          { kind: "state", text: "doc.comment_added", ...kept },
+          { kind: "other", text: "doc.comment_added", ...kept },
+        ]);
+        assert.deepStrictEqual(yield* holding(sql, secret), []);
+        assert.deepStrictEqual(
+          recorder.wakes.map(({ wake }) => wake.events.map((event) => [event.kind, event.person?.address, event.data?.includes("please look")])),
+          [[["other", "mem:@alice", true]]],
+        );
       }),
     ));
 
@@ -325,7 +360,7 @@ describe("wakeFrom", () => {
         yield* advance(3_000);
 
         assert.deepStrictEqual(recorder.wakes, []);
-        const events = yield* Effect.promise(() => sql.all<{ inbox_event: string; kind: string; text: string | null; wake: string }>("SELECT inbox_event, kind, text, wake FROM gw_events ORDER BY id"));
+        const events = yield* Effect.promise(() => sql.all<{ inbox_event: string; kind: string; text: string | null; wake: string }>("SELECT inbox_event, kind, text, wake FROM gw_events WHERE kind <> 'connection' ORDER BY id"));
         assert.deepStrictEqual(events, [
           { inbox_event: "mine", kind: "message", text: "my own words", wake: "self" },
           { inbox_event: "said", kind: "message", text: null, wake: "unlisted" },
@@ -391,10 +426,40 @@ describe("wakeFrom", () => {
   const changesBy = (sql: Sql, wake: string) =>
     Effect.promise(() =>
       sql.all<{ inbox_event: string; kind: string; person: string | null; text: string | null; raw: string | null }>(
-        "SELECT inbox_event, kind, person, text, raw FROM gw_events WHERE wake = ? ORDER BY id",
+        "SELECT inbox_event, kind, person, text, raw FROM gw_events WHERE wake = ? AND kind <> 'connection' ORDER BY id",
         wake,
       ),
     );
+
+  it.effect("takes an edit once that comes live and then again from the platform's history, and a later edit in the same second too", () =>
+    withCore({}, (recorder, sql) =>
+      Effect.gen(function* () {
+        (yield* Waker).setTarget(recorder.target());
+        yield* (yield* Channels).connect([saying()], () => sink);
+        const inbox = yield* Inbox;
+        yield* inbox.open;
+        const say = (event: string, said: Said) => Effect.andThen(inbox.receive("mem", event, { id: event, ...said }), inbox.drain);
+        yield* say("live:1", { place: "general", by: "alice", text: "hello", message: "1", at: 1 });
+        yield* say("live:1-edited", { kind: "edit", place: "general", by: "alice", text: "hello all", message: "1", at: 10 });
+        yield* say("history:1-edited", { kind: "edit", place: "general", by: "alice", text: "hello all", message: "1", at: 10 });
+        yield* say("live:1-edited-again", { kind: "edit", place: "general", by: "alice", text: "hello everyone", message: "1", at: 10 });
+        const edits = yield* Effect.promise(() => sql.all<{ text: string }>("SELECT text FROM gw_events WHERE kind = 'edit' ORDER BY id"));
+        assert.deepStrictEqual(edits.map(({ text }) => text), ["hello all", "hello everyone"]);
+      }),
+    ),
+  );
+
+  it.effect("does not wake the bot for a deleted message whose first copy comes again, but does for one that was only logged before", () => {
+    const at = 1_793_080_400_000;
+    const by = message("dm-alice", "", { person: "alice" });
+    const events: Record<string, Partial<Happening>[]> = {
+      history: [{ message: "mem:#dm-alice/1", text: "book the flight", past: true }, { message: "mem:#dm-alice/2", text: "are you there?", past: true }],
+      deleted: [{ kind: "delete", message: "mem:#dm-alice/1", at }],
+      live: [{ message: "mem:#dm-alice/1", text: "book the flight" }, { message: "mem:#dm-alice/2", text: "are you there?" }],
+    };
+    const channel = new Scripted(({ id }) => events[id]!.map((each) => ({ ...by, ...each })));
+    return withCore({}, () => Effect.map(deliver(channel, Object.keys(events)), ({ logged }) => assert.deepStrictEqual(logged, ["are you there?"])));
+  });
 
   it.effect("judges an edit or another change to a message the log keeps by the list as it is now, so someone taken off it cannot bring new words through an old message", () => {
     const lists: Record<string, string[]> = {};

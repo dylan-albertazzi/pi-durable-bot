@@ -1,10 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createWriteStream, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { gunzipSync } from "node:zlib";
+import { downloadFile, type DownloadOptions } from "../core/download.ts";
 
 export const CLOUDFLARED_VERSION = "2026.10.7";
 
@@ -37,7 +36,6 @@ const ASSETS: Record<string, Asset> = {
 };
 
 const RELEASES = "https://github.com/cloudflare/cloudflared/releases/download";
-const DOWNLOAD_MS = 5 * 60_000;
 
 const programName = (platform: NodeJS.Platform) => (platform === "win32" ? "cloudflared.exe" : "cloudflared");
 
@@ -53,7 +51,7 @@ function findCloudflared(binDir: string, platform = process.platform, path = pro
   return undefined;
 }
 
-export interface DownloadOptions {
+export interface CloudflaredOptions extends DownloadOptions {
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
   readonly releases?: string;
@@ -64,7 +62,7 @@ export interface DownloadOptions {
 
 const downloading = new Map<string, Promise<string>>();
 
-export function ensureCloudflared(binDir: string, options: DownloadOptions = {}): Promise<string> {
+export function ensureCloudflared(binDir: string, options: CloudflaredOptions = {}): Promise<string> {
   const found = findCloudflared(binDir, options.platform, options.path);
   if (found) return Promise.resolve(found);
   const running = downloading.get(binDir);
@@ -74,7 +72,7 @@ export function ensureCloudflared(binDir: string, options: DownloadOptions = {})
   return download;
 }
 
-export async function downloadCloudflared(binDir: string, options: DownloadOptions = {}): Promise<string> {
+export async function downloadCloudflared(binDir: string, options: CloudflaredOptions = {}): Promise<string> {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const asset = (options.assets ?? ASSETS)[`${platform}-${arch}`];
@@ -89,17 +87,7 @@ export async function downloadCloudflared(binDir: string, options: DownloadOptio
   const target = join(binDir, programName(platform));
   options.print?.("downloading cloudflared", { version: CLOUDFLARED_VERSION, asset: asset.name });
   try {
-    const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(DOWNLOAD_MS) });
-    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-    const hash = createHash("sha256");
-    const hashing = new Transform({
-      transform(chunk: Buffer, _encoding, done) {
-        hash.update(chunk);
-        done(null, chunk);
-      },
-    });
-    await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), hashing, createWriteStream(download, { mode: 0o600 }));
-    const digest = hash.digest("hex");
+    const digest = await downloadFile(url, download, options);
     if (asset.name.endsWith(".tgz")) {
       if (digest !== asset.archiveSha256) throw new Error(`${asset.name} does not match its SHA-256 (got ${digest})`);
       const program = untar(gunzipSync(await readFile(download)), "cloudflared");

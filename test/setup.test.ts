@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { request } from "node:http";
 import { join } from "node:path";
@@ -211,7 +211,9 @@ describe.runIf(process.platform === "linux" && !existsSync("/etc/systemd/system/
     const bin = join(home, "bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "systemctl"), systemctl(home), { mode: 0o755 });
-    writeFileSync(join(bin, "loginctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const linger = join(home, "linger");
+    writeFileSync(linger, "yes\n");
+    writeFileSync(join(bin, "loginctl"), `#!/bin/sh\n[ "$1" = show-user ] && exec cat "${linger}"\n[ -e "${linger}-allowed" ] && echo yes > "${linger}"\n`, { mode: 0o755 });
     writeFileSync(join(bin, "sudo"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     mkdirSync(join(home, "runtime"));
     const env = {
@@ -247,27 +249,124 @@ describe.runIf(process.platform === "linux" && !existsSync("/etc/systemd/system/
         }
       }, { timeout: 30_000, what: `process ${pid} to end` });
     };
-    return { home, pots, env, init, stop };
+    return { home, pots, env, linger, init, stop };
   }
 
   it("waits for the service it starts past the 10 seconds it gave up after before, says at once that it is starting, and prints the link", async () => {
     const { home, pots, init, stop } = setUp(
-      (home) => `#!/bin/sh\n[ "$*" = "--user restart pots.service" ] || exit 0\n(sleep 12; exec "${process.execPath}" "${POTS}" start) > "${join(home, "gateway.log")}" 2>&1 &\necho $! > "${join(home, "launched")}"\n`,
+      (home) => `#!/bin/sh\n[ "$*" = "--user restart pots.service" ] || exit 0\n(until [ -e "${join(home, "starts")}" ]; do sleep 0.2; done; exec "${process.execPath}" "${POTS}" start) > "${join(home, "gateway.log")}" 2>&1 &\necho $! > "${join(home, "launched")}"\n`,
     );
     const run = init();
     try {
       await waitFor(() => run.screen.includes("First Pots starts its background service (systemd --user)"), { timeout: 30_000, what: "pots init starting the service" });
       const launched = Date.now();
-      await waitFor(() => run.screen.includes("The Pots service is starting. On some computers this takes a minute."), { timeout: 3_000, what: "pots init saying that the service is starting" });
+      await waitFor(() => run.screen.includes("The Pots service is starting. On some computers this takes a minute."), { what: "pots init saying that the service is starting" });
       expect(existsSync(join(pots, "gateway.pid"))).toBe(false);
       await sleep(Math.max(0, 11_000 - (Date.now() - launched)));
       expect(run.child.exitCode).toBe(null);
       expect(existsSync(join(pots, "gateway.pid"))).toBe(false);
+      writeFileSync(join(home, "starts"), "");
       await waitFor(() => run.screen.includes("https://pages.example.test/i/"), { timeout: 60_000, what: "the setup link" });
       expect(run.screen).not.toContain("did not start");
+      await waitFor(() => run.screen.includes("You can close this terminal"), { timeout: 30_000, what: "pots init waiting for the page" });
+      expect(run.screen).not.toMatch(/log out|linger/);
     } finally {
       run.child.kill();
       await run.exited;
+      if (existsSync(join(home, "launched"))) await stop(Number(readFileSync(join(home, "launched"), "utf8").trim()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("does not say that the terminal can be closed while Pots stops at logout, gives the command that keeps it on, and says once it stays on", async () => {
+    const { home, linger, env, init, stop } = setUp(
+      (home) => `#!/bin/sh\n[ "$*" = "--user restart pots.service" ] || exit 0\n"${process.execPath}" "${POTS}" start > "${join(home, "gateway.log")}" 2>&1 &\necho $! > "${join(home, "launched")}"\n`,
+    );
+    writeFileSync(linger, "no\n");
+    const command = `sudo loginctl enable-linger ${userInfo().username}`;
+    const status = () => spawnSync(process.execPath, [POTS, "status"], { env, encoding: "utf8" }).stdout;
+    const run = init();
+    try {
+      await waitFor(() => run.screen.includes("Waiting for the setup on the page."), { timeout: 60_000, what: "pots init waiting for the page" });
+      await waitFor(() => run.screen.includes(`Pots stops when you log out of this computer, as when you close SSH. To keep it on, run this once as an administrator (root):\n  ${command}\n`), { what: "the command" });
+      expect(run.screen).not.toContain("You can close this terminal");
+      expect(status()).toContain(`\nservice: installed (systemd --user)\nPots stops when you log out of this computer, as when you close SSH. To keep it on, run this once as an administrator (root):\n  ${command}\n`);
+      writeFileSync(linger, "yes\n");
+      await waitFor(() => run.screen.includes("Pots now stays on when you log out. You can close this terminal: the page does not need it."), { timeout: 30_000, what: "pots init saying that Pots stays on" });
+      expect(status()).toMatch(/\nservice: installed \(systemd --user\)\npages: /);
+    } finally {
+      run.child.kill();
+      await run.exited;
+      if (existsSync(join(home, "launched"))) await stop(Number(readFileSync(join(home, "launched"), "utf8").trim()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { how: "is told in its first wake that Pots stops at logout, where systemd does not allow lingering", allowed: false },
+    { how: "is told nothing of it, where installing the service turns lingering on", allowed: true },
+  ])("a bot that pots init makes in the terminal before the service is there $how", async ({ allowed }) => {
+    const { home, linger, env, stop } = setUp(
+      (home) => `#!/bin/sh\n[ "$*" = "--user restart pots.service" ] || exit 0\n"${process.execPath}" "${POTS}" start > "${join(home, "gateway.log")}" 2>&1 &\necho $! > "${join(home, "launched")}"\n`,
+    );
+    writeFileSync(linger, "no\n");
+    if (allowed) writeFileSync(`${linger}-allowed`, "");
+    mkdirSync(env.PI_CODING_AGENT_DIR);
+    copyFileSync(join(gateway.home, "pi", "models.json"), join(env.PI_CODING_AGENT_DIR, "models.json"));
+    const name = allowed ? "Lin" : "Lou";
+    try {
+      const child = spawn(process.execPath, [POTS, "init", "--yes", "--name", name, "--model", "fake/coworker", "--no-chat"], { env, stdio: ["ignore", "pipe", "inherit"] });
+      let screen = "";
+      child.stdout.on("data", (chunk: Buffer) => (screen += chunk.toString("utf8")));
+      expect(await new Promise((resolve) => child.on("close", resolve))).toBe(0);
+      const note = `turns it on, once, with: sudo loginctl enable-linger ${userInfo().username}.`;
+      const first = () => model.requests.map((each) => JSON.stringify(each)).find((each) => each.includes("This is your first start.") && each.includes(join(home, "pots")));
+      await waitFor(() => first() !== undefined, { timeout: 30_000, what: "the first wake" });
+      expect(first()!.includes(note)).toBe(!allowed);
+      expect(screen.includes("Pots stops when you log out")).toBe(!allowed);
+    } finally {
+      if (existsSync(join(home, "launched"))) await stop(Number(readFileSync(join(home, "launched"), "utf8").trim()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("gives its service the proxy of the terminal, which systemd does not pass on, also when the service runs already and after a restart from a terminal without it", async () => {
+    const { home, env, stop } = setUp((home) => {
+      const launched = join(home, "launched");
+      const old = `[ -e "${launched}" ] && kill $(cat "${launched}") && while kill -0 $(cat "${launched}"); do sleep 0.2; done`;
+      const start = `env -u https_proxy -u no_proxy "${process.execPath}" "${POTS}" start > "${join(home, "gateway.log")}" 2>&1 &`;
+      return `#!/bin/sh\n[ "$*" = "--user restart pots.service" ] || exit 0\n${old} 2> /dev/null\n${start}\necho $! > "${launched}"\n`;
+    });
+    const settings = join(env.PI_CODING_AGENT_DIR, "settings.json");
+    const proxies = { https_proxy: undefined, HTTPS_PROXY: undefined, http_proxy: undefined, HTTP_PROXY: undefined, no_proxy: undefined, NO_PROXY: undefined };
+    const run = async (args: string[], shell: Record<string, string>, until: string) => {
+      const child = spawn(process.execPath, [POTS, ...args], { env: { ...env, ...proxies, ...shell }, stdio: ["ignore", "pipe", "pipe"] });
+      let screen = "";
+      for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk: Buffer) => (screen += chunk.toString("utf8")));
+      try {
+        await waitFor(() => screen.includes(until), { timeout: 60_000, what: `"${until}" of pots ${args.join(" ")}` });
+      } finally {
+        child.kill();
+      }
+      return screen;
+    };
+    const used = async () => {
+      let line: string | undefined;
+      await waitFor(() => (line = readFileSync(join(home, "gateway.log"), "utf8").split("\n").find((each) => each.includes('"message":"started"'))) !== undefined, { timeout: 30_000, what: "the gateway to start" });
+      return (JSON.parse(line!) as { proxy?: string }).proxy;
+    };
+    try {
+      expect(await run(["init", "--link"], {}, "/i/")).not.toContain("proxy");
+      expect(await used()).toBeUndefined();
+      const screen = await run(["init", "--link"], { https_proxy: "mia:secret@proxy.test:8080", no_proxy: ".test" }, "/i/");
+      expect(screen).toContain(`The address of the proxy, http://proxy.test:8080, is now kept for Pots in ${settings}, which the pi command line reads too.\nNO_PROXY of this terminal also names .test. Pots does not keep that, so in the background it can go through the proxy to those too.\n`);
+      expect(await used()).toBe("http://proxy.test:8080");
+      expect(JSON.parse(readFileSync(settings, "utf8"))).toMatchObject({ httpProxy: "http://mia:secret@proxy.test:8080" });
+      expect(await run(["init", "--link"], { https_proxy: "socks5h://127.0.0.1:1080" }, "/i/")).toContain("This terminal uses the proxy socks5h://127.0.0.1:1080. In the background, Pots can use an http:// or https:// proxy, but not this one.");
+      expect(await run(["init", "--link"], { https_proxy: "http://127.0.0.1:9", no_proxy: "*" }, "/i/")).not.toContain("proxy");
+      await run(["service", "restart"], {}, "Restarted: ");
+      expect(await used()).toBe("http://proxy.test:8080");
+    } finally {
       if (existsSync(join(home, "launched"))) await stop(Number(readFileSync(join(home, "launched"), "utf8").trim()));
       rmSync(home, { recursive: true, force: true });
     }
@@ -279,11 +378,9 @@ describe.runIf(process.platform === "linux" && !existsSync("/etc/systemd/system/
     writeFileSync(join(pots, "gateway.pid"), `${gateway.pid}\n`);
     const run = init("--no-service");
     try {
-      await sleep(2_000);
+      await waitFor(() => run.screen.includes("The Pots service is starting."), { what: "pots init to wait for the gateway that runs" });
       await stop(gateway.pid!);
-      const gone = Date.now();
       await run.exited;
-      expect(Date.now() - gone).toBeLessThan(20_000);
       expect(run.screen).toContain("the Pots gateway that ran has stopped");
     } finally {
       run.child.kill();

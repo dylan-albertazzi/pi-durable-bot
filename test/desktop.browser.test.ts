@@ -2,13 +2,14 @@ import { connect } from "node:net";
 import { pipeline } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createWebSocketStream, WebSocketServer } from "ws";
+import type { Language } from "../src/core/language.ts";
 import { renderDesktopPage } from "../src/pages/desktop-page.ts";
 import { chromePath, startChrome } from "./support/chrome.ts";
 import { FakeVnc, SECURITY_NONE } from "./support/vnc.ts";
 
 const path = chromePath();
 
-async function serveDesktop(resizable = false, area: [number, number, number, number] = [3750, 1305, 180, 26]) {
+async function serveDesktop(resizable = false, area: [number, number, number, number] = [3750, 1305, 180, 26], lang: Language = "en") {
   const chrome = await startChrome(path!);
   onTestFinished(() => chrome.stop());
   const size = resizable ? { width: 1280, height: 800 } : { width: 5120, height: 2003 };
@@ -24,8 +25,8 @@ async function serveDesktop(resizable = false, area: [number, number, number, nu
   const now = Date.now();
   const link = { state: "open" as const, mine: false, now, expires: now + 900_000, resizable, size: null };
   const html = renderDesktopPage(
-    { ...link, id: "D1", text: "Enter the code", input: "code", area, minutes: 15, expiresAt: link.expires, startedAt: null, madeFor: null },
-    "Ada", { lang: "en", quickTunnel: false, remote: "darwin" },
+    { ...link, id: "D1", text: "Enter the code", input: "code", area, minutes: 15, expiresAt: link.expires, startedAt: null },
+    "Ada", { lang, quickTunnel: false, remote: "darwin" },
   );
   const url = chrome.serve(html);
   chrome.serveFile(url, "state", JSON.stringify(link));
@@ -50,11 +51,28 @@ async function openPhone(area?: [number, number, number, number], viewport = { w
     const x = r.left + ${px} * r.width / c.width, y = r.top + ${py} * r.height / c.height;
     return { x, y, scale: r.width / c.width, visible: y < visualViewport.height && document.elementFromPoint(x, y) === c };
   })()`);
-  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#start-button').disabled`)).toBe(false), 5000);
+  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#start-button').disabled`)).toBe(false));
   await tap("#start-button");
-  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#screen canvas')?.width`)).toBe(size.width), 5000);
+  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#screen canvas')?.width`)).toBe(size.width));
   return { page, touch, tap, center, project, vnc };
 }
+
+it.skipIf(!path)("the browser fills the link's end and its minutes into the page's words, in each language", { timeout: 60_000 }, async () => {
+  const lines: Record<Language, [RegExp, RegExp]> = {
+    en: [/^The link works until \d{2}:\d{2}\s[AP]M · 15 minutes after Start$/, /^The link ends at \d{2}:\d{2}\s[AP]M · only this device can use it$/],
+    zh: [/^链接 \d{2}:\d{2} 后失效 · 开始后有 15 分钟$/, /^链接 \d{2}:\d{2} 后失效 · 只有这台设备能用$/],
+    pt: [/^O link expira às \d{2}:\d{2} · 15 minutos depois de começar$/, /^O link expira às \d{2}:\d{2} · só este dispositivo pode usá-lo$/],
+  };
+  for (const lang of ["en", "zh", "pt"] as const) {
+    const { chrome, url, size } = await serveDesktop(false, undefined, lang);
+    const page = await chrome.openUrl(url);
+    const text = (id: string) => page.eval<string>(`document.getElementById('${id}').textContent`);
+    await vi.waitFor(async () => expect(await text("start-meta")).toMatch(lines[lang][0]));
+    await page.eval(`document.getElementById('start-button').click()`);
+    await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#screen canvas')?.width`)).toBe(size.width));
+    await vi.waitFor(async () => expect(await text("hint-meta")).toMatch(lines[lang][1]));
+  }
+});
 
 it.skipIf(!path)("a phone can find and tap a field on the second display without dragging the desktop", { timeout: 60_000 }, async () => {
   const { page, touch, tap, project, vnc } = await openPhone();
@@ -85,9 +103,7 @@ it.skipIf(!path)("a phone can find and tap a field on the second display without
   expect(rotated.visible).toBe(true);
   expect(rotated.scale * 26).toBeGreaterThanOrEqual(43);
 
-  await touch("touchStart", [320, 180]);
-  await touch("touchMove", [356, 180]);
-  await touch("touchEnd");
+  await Promise.all([touch("touchStart", [320, 180]), touch("touchMove", [356, 180]), touch("touchEnd")]);
   expect((await field()).x).toBeGreaterThan(rotated.x + 15);
   await touch("touchStart", [320, 220], [410, 220]);
   await touch("touchMove", [320, 120], [410, 120]);
@@ -195,14 +211,15 @@ it.skipIf(!path)("the floating controls leave even the last row in reach on a sh
 it.skipIf(!path)("a small mark on a large desktop opens at 1:1 in a computer browser", { timeout: 60_000 }, async () => {
   const { chrome, url, size } = await serveDesktop();
   const page = await chrome.openUrl(url, { width: 1024, height: 800 });
-  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#start-button').disabled`)).toBe(false), 5000);
+  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#start-button').disabled`)).toBe(false));
   await page.eval(`document.querySelector('#start-button').click()`);
-  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#screen canvas')?.width`)).toBe(size.width), 5000);
+  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#screen canvas')?.width`)).toBe(size.width));
   expect(await page.eval(`(() => {
     const c = document.querySelector('#screen canvas'), r = c.getBoundingClientRect();
     return { scale: r.width / c.width, hit: document.elementFromPoint(r.x + 3840, r.y + 1318) === c,
       hint: !document.querySelector('#hint').hidden };
   })()`)).toEqual({ scale: 1, hit: true, hint: true });
+  expect(await page.eval(`[...document.querySelector('#session').childNodes].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.data)`)).toEqual([]);
   expect(await page.eval(`(() => {
     document.querySelector('#more-button').click();
     document.querySelector('#menu [data-mode=actual]').click();
@@ -219,9 +236,9 @@ it.skipIf(!path)("a phone can resize the desktop even when browser bars shorten 
     mobile: true,
     before: `Object.defineProperty(visualViewport, 'height', { value: 790 })`,
   });
-  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#start-button').disabled`)).toBe(false), 5000);
+  await vi.waitFor(async () => expect(await page.eval(`document.querySelector('#start-button').disabled`)).toBe(false));
   await page.eval(`document.querySelector('#start-button').click()`);
-  await vi.waitFor(() => expect(vnc.width).toBe(500), 5000);
+  await vi.waitFor(() => expect(vnc.width).toBe(500));
   const height = await page.eval<number>(`document.querySelector('#screen').getBoundingClientRect().height`);
   expect(vnc.height).toBe(Math.round(height * 500 / 390));
 });

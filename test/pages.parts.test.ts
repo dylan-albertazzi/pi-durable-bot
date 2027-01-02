@@ -1,21 +1,28 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { Resolver } from "node:dns/promises";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { gzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Database, openDatabase } from "../src/agent/agent.ts";
 import { CLOUDFLARED_VERSION, downloadCloudflared, ensureCloudflared, untar } from "../src/pages/cloudflared.ts";
 import { fileTestHooks, inside, openFile, pageFolder, pathSegments } from "../src/pages/files.ts";
-import { PageHost, QUICK_TUNNEL_NOTE } from "../src/pages/host.ts";
+import { PageHost, QUICK_TUNNEL_NOTE, UNCONFIRMED_NOTE } from "../src/pages/host.ts";
 import { readSettings } from "../src/pages/settings.ts";
 import { BotPages, PAGE_DAYS, SECRET_LINK_MS } from "../src/pages/store.ts";
 import { retryTimes } from "../src/pages/links.ts";
 import { recordWakes } from "./support/wakes.ts";
-import { QuickTunnel } from "../src/pages/tunnel.ts";
+import { inPublicDns, QuickTunnel } from "../src/pages/tunnel.ts";
 import { waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 
 const DAY = 86_400_000;
 const dirs: string[] = [];
@@ -187,8 +194,8 @@ describe("password links", () => {
 
   it("refuse a value with a line break, a missing value, a bad file or key, and keep the link open", async () => {
     const link = await f.pages.createSecretLink({ file: "c.env", keys: ["A"] });
-    expect(await f.pages.submitSecret(link.token, form({ A: "a\nB=injected" }))).toEqual({ problem: "The value of A has a line break or another control character; paste it again." });
-    expect(await f.pages.submitSecret(link.token, form({ A: "  " }))).toEqual({ problem: "Fill in every value." });
+    expect(await f.pages.submitSecret(link.token, form({ A: "a\nB=injected" }))).toEqual({ problem: { control: "A" } });
+    expect(await f.pages.submitSecret(link.token, form({ A: "  " }))).toEqual({ problem: "empty" });
     expect((await f.pages.secretLink(link.token))?.state).toBe("open");
     await expect(f.pages.createSecretLink({ file: "../x.env", keys: ["A"] })).rejects.toThrow('bad --file "../x.env"');
     await expect(f.pages.createSecretLink({ file: "x.env", keys: ["1A"] })).rejects.toThrow('bad key "1A"');
@@ -278,7 +285,7 @@ describe("password links", () => {
       const link = await f.pages.createSecretLink({ file: "r.env", keys: ["A"] });
       f.failWakes = 1;
       expect(await f.pages.submitSecret(link.token, form({ A: "kept" }))).toBe("saved");
-      await vi.waitFor(() => expect(f.woke.map((wake) => wake.requestId)).toEqual(["secret:S1"]), { timeout: 2_000, interval: 10 });
+      await vi.waitFor(() => expect(f.woke.map((wake) => wake.requestId)).toEqual(["secret:S1"]), { interval: 10 });
       expect(await f.sql.get("SELECT state FROM bot_secret_links")).toEqual({ state: "used" });
     } finally {
       retryTimes.ms = [1_000, 5_000, 30_000, 60_000];
@@ -297,6 +304,35 @@ describe("password links", () => {
     expect(f.woke.map((wake) => wake.requestId)).toEqual(["secret:S1"]);
     expect(await f.sql.get("SELECT state, woken_at IS NOT NULL AS woken, claim FROM bot_secret_links")).toEqual({ state: "used", woken: 1, claim: null });
     expect(readFileSync(join(f.secrets, "a.env"), "utf8")).toBe("A=kept\n");
+  });
+
+  it("open on a page in the person's language, picked from the pots_lang cookie, then the browser, and its form answers in the same language", async () => {
+    const link = await f.pages.createSecretLink({ file: "lang.env", keys: ["A", "B"], text: "Paste <both>" });
+    const host = new PageHost({ home: f.dir, settingsFile: join(f.dir, "settings.json"), binDir: join(f.dir, "bin"), print: () => {} });
+    await host.start();
+    try {
+      host.register(f.pages);
+      const at = async (headers: Record<string, string>, body?: string, action = "") => {
+        const url = new URL(action, `http://127.0.0.1:${host.port}/s/${link.token}`);
+        const answer = await fetch(url, body === undefined ? { headers } : { method: "POST", body, headers: { ...headers, "content-type": "application/x-www-form-urlencoded" } });
+        return { status: answer.status, body: await answer.text() };
+      };
+      const chinese = await at({ "accept-language": "zh-CN,zh;q=0.9,en;q=0.8" });
+      expect(chinese.body).toContain('<html lang="zh-CN">');
+      expect(chinese.body).toContain("<h1>Coworker 需要你填写 2 个密钥</h1>");
+      expect(chinese.body).toContain("Paste &lt;both&gt;");
+      const portuguese = await at({ "accept-language": "zh-CN", cookie: "pots_lang=pt" });
+      expect(portuguese.body).toContain('<html lang="pt-BR">');
+      expect(portuguese.body).toContain("<h1>Coworker precisa de 2 valores secretos</h1>");
+      const action = /<form method="post" action="([^"]*)"/.exec(portuguese.body)![1]!;
+      expect(await at({ "accept-language": "zh-CN" }, "A=one", action)).toMatchObject({ status: 400, body: expect.stringContaining("Preencha todos os valores.") });
+      expect(await at({ "accept-language": "pt-BR,pt;q=0.9" }, "A=one")).toMatchObject({ status: 400, body: expect.stringContaining("Preencha todos os valores.") });
+      expect(await at({ "accept-language": "zh" }, "A=one&B=two")).toMatchObject({ status: 200, body: expect.stringContaining("A、B 已写入 lang.env。") });
+      expect(await at({ "accept-language": "pt" })).toMatchObject({ status: 410, body: expect.stringContaining("Este link já foi usado") });
+      expect(await at({ "accept-language": "zh", cookie: "pots_lang=en" })).toMatchObject({ status: 410, body: expect.stringContaining("This link was already used") });
+    } finally {
+      await host.stop();
+    }
   });
 });
 
@@ -399,6 +435,13 @@ describe("page cleanup", () => {
     expect(await f.pages.openLink(second.token)).toBeUndefined();
     const third = await f.pages.createLink("gone");
     expect((await f.pages.list()).pages.find((item) => item.page === "gone")!.links.map((link) => link.link)).toEqual([third.id]);
+  });
+
+  it("keeps the links of a page whose disk has another number since the last start", async () => {
+    page(f, "report");
+    const made = await f.pages.createLink("report");
+    await f.sql.run("UPDATE bot_page_links SET folder = '999999' || substr(folder, instr(folder, ':'))");
+    expect(await f.pages.openLink(made.token)).toMatchObject({ id: made.id, page: "report" });
   });
 
   it("counts a change to any file, also one whose time was set back, and deletes nothing a page links to", async () => {
@@ -510,10 +553,32 @@ describe("the Quick Tunnel", () => {
     writeFileSync(join(dir, "change-2"), "");
     const quick = make();
     expect(await quick.ensure()).toBe("https://run-1-fake.trycloudflare.com");
-    await waitFor(() => quick.address === "https://run-2-fake.trycloudflare.com", { what: "the second run's address", timeout: 5_000 });
+    await waitFor(() => quick.address === "https://run-2-fake.trycloudflare.com", { what: "the second run's address" });
     expect(messages).toContain("quick tunnel ended");
-    await waitFor(() => quick.address === "https://changed-2-fake.trycloudflare.com", { what: "the changed address", timeout: 5_000 });
+    await waitFor(() => quick.address === "https://changed-2-fake.trycloudflare.com", { what: "the changed address" });
     expect(await quick.ensure()).toBe("https://changed-2-fake.trycloudflare.com");
+  });
+
+  it("gives a registered tunnel's link when the caller's limit ends before DNS has answered", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const registered = Promise.withResolvers<void>();
+      const dns = vi.fn(() => {
+        registered.resolve();
+        return new Promise<void>(() => {});
+      });
+      const quick = make({ ready: dns, startTimeoutMs: 60_000 });
+      const link = quick.ensure();
+      await registered.promise;
+      vi.advanceTimersByTime(60_000);
+      await expect(link).resolves.toBe("https://run-1-fake.trycloudflare.com");
+      expect(dns).toHaveBeenCalledOnce();
+      expect(quick.showRetryNote).toBe(true);
+      expect(messages).toContain("quick tunnel connected; its address may not open yet");
+      expect(messages).not.toContain("quick tunnel had no address in time");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says why in a person's words when it gets no connection, cloudflared's own output only in the log, and when there is no cloudflared", async () => {
@@ -521,7 +586,7 @@ describe("the Quick Tunnel", () => {
     const error = await make({ startTimeoutMs: 400 })
       .ensure()
       .then(() => undefined, (error: Error) => error.message);
-    expect(error).toBe("the Cloudflare Quick Tunnel had no address after 0 seconds: cloudflared gave no address");
+    expect(error).toBe("the Cloudflare Quick Tunnel had no address after 0 seconds: cloudflared gave no address; try again in a minute");
     expect(messages).toContain("quick tunnel had no address in time");
     await tunnel!.stop();
     const missing = make({ program: async () => Promise.reject(new Error("could not download cloudflared")) });
@@ -529,15 +594,67 @@ describe("the Quick Tunnel", () => {
     expect(missing.status()).toEqual({ state: "off", error: "could not download cloudflared" });
   });
 
-  it("gives up on a link's wait soon when cloudflared ends at once each time, and says why", async () => {
+  it("starts cloudflared's time for an address when it runs, not when its download begins", async () => {
+    writeFileSync(join(dir, "silent-1"), "");
+    let downloaded = false;
+    const program = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      downloaded = true;
+      return [process.execPath, script, dir];
+    };
+    await expect(make({ program, startTimeoutMs: 300 }).ensure()).rejects.toThrow("the Cloudflare Quick Tunnel had no address after 0 seconds");
+    expect(downloaded).toBe(true);
+  });
+
+  it("says how far a long download is, goes on with it, and has the link for who asks again", async () => {
+    const download = Promise.withResolvers<void>();
+    const quick = make({
+      downloadWaitMs: 100,
+      program: async ({ progress }) => {
+        progress({ received: 12_100_000, total: 37_667_293 });
+        await download.promise;
+        return [process.execPath, script, dir];
+      },
+    });
+    const asked = await quick.ensure().catch((error: unknown) => error);
+    expect(asked).toMatchObject({ controlCode: "downloading", message: "still downloading cloudflared, the program that makes the link (12 of 38 MB)" });
+    expect(quick.download).toEqual({ received: 12_100_000, total: 37_667_293 });
+    download.resolve();
+    expect(await quick.ensure()).toBe("https://run-1-fake.trycloudflare.com");
+    expect(quick.download).toBeUndefined();
+    expect(readFileSync(join(dir, "runs"), "utf8")).toBe("1");
+  });
+
+  it("ends the download when it stops", async () => {
+    const quick = make({ program: ({ signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))) });
+    const asked = quick.ensure().catch((error: Error) => error.message);
+    await quick.stop();
+    expect(await asked).toBe("the gateway is stopping");
+    expect(messages).toEqual([]);
+  });
+
+  it("gives up on a link's wait the third time cloudflared ends at once, not at the wait's end, and says why", async () => {
     const quits = join(dir, "quits.cjs");
     writeFileSync(quits, 'process.stderr.write("ERR failed to request quick Tunnel: 429 Too Many Requests\\n"); process.exit(1);');
-    const started = Date.now();
-    const error = await make({ program: async () => [process.execPath, quits], startTimeoutMs: 30_000 })
+    let starts = 0;
+    const error = await make({ program: async () => (starts++, [process.execPath, quits]), startTimeoutMs: 30_000 })
       .ensure()
       .then(() => undefined, (error: Error) => error.message);
     expect(error).toBe("Cloudflare refused a new Quick Tunnel for now (too many requests); try again in a few minutes");
-    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(starts).toBe(3);
+  });
+
+  it("does not take the made-up address that Clash's DNS gives every name for a name that others can open", async () => {
+    vi.spyOn(Resolver.prototype, "resolve4").mockResolvedValue(["198.18.0.11"]);
+    let asked = 0;
+    vi.stubGlobal("fetch", async () => Response.json(++asked < 3 ? { Status: 3 } : { Status: 0, Answer: [{ type: 1, data: "104.16.230.132" }] }));
+    try {
+      expect(await make({ ready: undefined, startTimeoutMs: WAIT_MS }).ensure()).toBe("https://run-1-fake.trycloudflare.com");
+      expect(asked).toBe(3);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 
   it.skipIf(process.platform === "win32")("stops a cloudflared that a crashed gateway left running", async () => {
@@ -546,7 +663,7 @@ describe("the Quick Tunnel", () => {
     const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     try {
       await make().ensure();
-      await waitFor(() => !running(left.pid!), { what: "the left cloudflared to stop", timeout: 5_000 });
+      await waitFor(() => !running(left.pid!), { what: "the left cloudflared to stop" });
       await tunnel!.stop();
       writeFileSync(join(dir, "cloudflared.pid"), `${unrelated.pid}\n${join(dir, "cloudflared.yml")}\n`);
       await make().ensure();
@@ -555,6 +672,49 @@ describe("the Quick Tunnel", () => {
       left.kill("SIGKILL");
       unrelated.kill("SIGKILL");
     }
+  });
+});
+
+describe("the wait until a new address is in public DNS", () => {
+  const NAME = "https://made-just-now.trycloudflare.com";
+  const NOT_FOUND = { Status: 3 };
+  const FOUND = { Status: 0, Answer: [{ type: 1, data: "104.16.230.132" }] };
+  let asked: string[] = [];
+  const publicDns = (answer: (server: string, n: number) => object | undefined) => {
+    asked = [];
+    vi.stubGlobal("fetch", async (input: string) => {
+      asked.push(input);
+      const what = answer(new URL(input).hostname, asked.length);
+      if (!what) throw new TypeError("fetch failed");
+      return Response.json(what);
+    });
+  };
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("goes on while DNS says that the name is not there yet", async () => {
+    publicDns((_, n) => (n < 4 ? NOT_FOUND : FOUND));
+    await inPublicDns(NAME, { silentMs: 100, notFoundMs: WAIT_MS });
+    expect(asked).toEqual(Array(4).fill("https://1.1.1.1/dns-query?name=made-just-now.trycloudflare.com&type=A"));
+  });
+
+  it("asks the second server when the first gives no answer", async () => {
+    publicDns((server, n) => (server === "1.1.1.1" ? undefined : n < 4 ? NOT_FOUND : FOUND));
+    await inPublicDns(NAME, { silentMs: 100, notFoundMs: WAIT_MS });
+    expect(asked.map((url) => new URL(url).hostname)).toEqual(["1.1.1.1", "8.8.8.8", "1.1.1.1", "8.8.8.8"]);
+  });
+
+  it("ends sooner when no DNS server answers", async () => {
+    publicDns(() => undefined);
+    await expect(inPublicDns(NAME, { silentMs: 100, notFoundMs: WAIT_MS })).rejects.toThrow("no public DNS server answered over HTTPS");
+    expect(asked).toHaveLength(2);
+  });
+
+  it("ends, and says so, when DNS never gets the name", async () => {
+    publicDns(() => NOT_FOUND);
+    await expect(inPublicDns(NAME, { silentMs: 100, notFoundMs: 200 })).rejects.toThrow("public DNS does not have made-just-now.trycloudflare.com yet");
   });
 });
 
@@ -575,14 +735,14 @@ describe("the page host", () => {
     await f.sql.close();
   });
 
-  const host = () => {
+  const host = (ready = async () => {}) => {
     const made = new PageHost({
       home: dir,
       settingsFile: join(dir, "settings.json"),
       binDir: join(dir, "bin"),
       print: () => {},
       cloudflared: async () => [process.execPath, script, dir],
-      tunnel: { backoff: { firstMs: 20, maxMs: 100, resetAfterMs: 60_000 }, startTimeoutMs: 5_000, ready: async () => {} },
+      tunnel: { backoff: { firstMs: 20, maxMs: 100, resetAfterMs: 60_000 }, startTimeoutMs: 5_000, ready },
     });
     hosts.push(made);
     return made;
@@ -609,7 +769,7 @@ describe("the page host", () => {
     writeFileSync(join(dir, "cloudflared.pid"), `${left.pid}\n${join(dir, "cloudflared.yml")}\n`);
     try {
       await host().start();
-      await waitFor(() => !running(left.pid!), { what: "the left tunnel to stop", timeout: 5_000 });
+      await waitFor(() => !running(left.pid!), { what: "the left tunnel to stop" });
       expect(existsSync(join(dir, "cloudflared.pid"))).toBe(false);
     } finally {
       left.kill("SIGKILL");
@@ -650,6 +810,109 @@ describe("the page host", () => {
     const old = await at("");
     expect([old.status, await old.text()]).toEqual([404, "Not found."]);
     expect((await submit()).status).toBe(404);
+  });
+
+  describe("closes a page's file itself, and leaves none to garbage collection", () => {
+    // Node 24 warns when garbage collection closes a file, and Node 25 ends the process: https://nodejs.org/api/deprecations.html#DEP0137
+    const closedByGarbageCollection = async () => {
+      setFlagsFromString("--expose-gc");
+      const collect = runInNewContext("gc") as () => void;
+      const closed: string[] = [];
+      const note = ({ message }: Error) => message.includes("on garbage collection") && closed.push(message);
+      process.on("warning", note);
+      for (let round = 0; round < 20; round++) {
+        collect();
+        await sleep(10);
+      }
+      process.off("warning", note);
+      return closed;
+    };
+
+    const served = async () => {
+      writeFileSync(join(dir, "settings.json"), JSON.stringify({ publicUrl: "https://coly.tail1234.ts.net" }));
+      page(f, "plan");
+      writeFileSync(join(f.dir, "pages", "plan", "style.css"), "h1 { color: teal }");
+      const pages = host();
+      await pages.start();
+      pages.register(f.pages);
+      return { port: pages.port!, path: new URL((await pages.link(f.pages, "plan")).url).pathname };
+    };
+
+    afterEach(() => {
+      delete fileTestHooks.beforeOpen;
+    });
+
+    it.each(["", "style.css", "__pots/kit/pots.css"])("when the person leaves before %j is sent", async (file) => {
+      const { port, path } = await served();
+      const person = connect(port, "127.0.0.1", () => person.write(`GET ${path}${file} HTTP/1.1\r\nhost: localhost\r\n\r\n`));
+      const serverSawThemLeave = () => fetch(`http://127.0.0.1:${port}/`);
+      await new Promise<void>((resolve) => {
+        fileTestHooks.beforeOpen = async () => {
+          person.destroy();
+          await once(person, "close");
+          await serverSawThemLeave();
+          resolve();
+        };
+      });
+      expect(await closedByGarbageCollection()).toEqual([]);
+    });
+
+    it("when the page's version cannot be read", async () => {
+      const { port, path } = await served();
+      fileTestHooks.beforeOpen = () => void vi.spyOn(f.pages, "version").mockRejectedValueOnce(new Error("database is locked"));
+      expect((await fetch(`http://127.0.0.1:${port}${path}`)).status).toBe(500);
+      expect(await closedByGarbageCollection()).toEqual([]);
+    });
+  });
+
+  it("says with a link that it may open later when public DNS did not have its address", async () => {
+    page(f, "demo");
+    const pages = host(() => Promise.reject(new Error("public DNS does not have it yet")));
+    await pages.start();
+    pages.register(f.pages);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.stubGlobal("fetch", async () => { throw new TypeError("fetch failed"); });
+    try {
+      expect((await pages.link(f.pages, "demo")).note).toBe(`${UNCONFIRMED_NOTE} ${QUICK_TUNNEL_NOTE}`);
+      expect((await pages.secret(f.pages, { file: "a.env", keys: ["A"] })).note).toContain(UNCONFIRMED_NOTE);
+      expect(await pages.chat(f.pages, { local: false })).toMatchObject({ via: "quick-tunnel", unconfirmed: true });
+      expect(await pages.chat(f.pages, { local: true })).not.toHaveProperty("unconfirmed");
+
+      clock.mockReturnValue(now + 9 * 60_000);
+      expect((await pages.link(f.pages, "demo")).note).toContain(UNCONFIRMED_NOTE);
+      clock.mockReturnValue(now + 10 * 60_000);
+      expect((await pages.link(f.pages, "demo")).note).toBe(QUICK_TUNNEL_NOTE);
+      expect(await pages.chat(f.pages, { local: false })).not.toHaveProperty("unconfirmed");
+    } finally {
+      vi.unstubAllGlobals();
+      clock.mockRestore();
+    }
+  });
+
+  it("stops repeating the retry note when a later lookup confirms the same address", async () => {
+    page(f, "demo");
+    const pages = host(() => Promise.reject(new Error("public DNS does not have it yet")));
+    await pages.start();
+    pages.register(f.pages);
+    const realNow = Date.now.bind(Date);
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsed);
+    const publicDns = vi.fn(async () => Response.json({ Status: 0, Answer: [{ type: 1, data: "104.16.230.132" }] }));
+    vi.stubGlobal("fetch", publicDns);
+    try {
+      const first = await pages.link(f.pages, "demo");
+      expect(first.note).toContain(UNCONFIRMED_NOTE);
+      expect(publicDns).not.toHaveBeenCalled();
+      elapsed = 60_000;
+      await Promise.all([pages.link(f.pages, "demo"), pages.link(f.pages, "demo")]);
+      await waitFor(async () => (await pages.link(f.pages, "demo")).note === QUICK_TUNNEL_NOTE, { what: "the warning to end after public DNS confirms the name" });
+      expect(new URL((await pages.link(f.pages, "demo")).url).hostname).toBe(new URL(first.url).hostname);
+      expect(publicDns).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+      clock.mockRestore();
+    }
   });
 
   it("starts the Quick Tunnel at the first link, and none while settings.json has a publicUrl", async () => {
@@ -707,10 +970,12 @@ describe("the cloudflared download", () => {
   const served = new Map<string, Buffer>();
   let requests: string[] = [];
   let cut = false;
+  let piece: { bytes: number; everyMs: number } | undefined;
 
   beforeEach(async () => {
     requests = [];
     cut = false;
+    piece = undefined;
     server = createServer((req, res) => {
       requests.push(req.url!);
       const body = served.get(req.url!.split("/").pop()!);
@@ -720,6 +985,11 @@ describe("the cloudflared download", () => {
         res.write(body.subarray(0, 10));
         setTimeout(() => res.destroy(), 20);
         return;
+      }
+      if (piece) {
+        const { bytes, everyMs } = piece;
+        const send = (at: number) => (at >= body.length ? res.end() : res.write(body.subarray(at, at + bytes), () => setTimeout(send, everyMs, at + bytes)));
+        return void send(0);
       }
       setTimeout(() => res.end(body), 50);
     });
@@ -780,6 +1050,21 @@ describe("the cloudflared download", () => {
     await expect(downloadCloudflared(bin, { platform: "aix" as NodeJS.Platform, arch: "ppc64" })).rejects.toThrow("there is no cloudflared release for aix-ppc64");
   });
 
+  it("takes a slow download, says how far it is, and gives up on one that stands still", async () => {
+    const bin = temp();
+    const options = { releases: base, platform: "linux" as const, arch: "x64", assets: { "linux-x64": { name: "cf-raw", sha256: sha(program) } } };
+    piece = { bytes: 5, everyMs: 300 };
+    const told: number[] = [];
+    await downloadCloudflared(bin, { ...options, stallMs: 2_000, progress: ({ received, total }) => told.push(received / total!) });
+    expect(told.length).toBeGreaterThan(5);
+    expect(told.at(-1)).toBe(1);
+    piece = { bytes: 5, everyMs: 5_000 };
+    await expect(downloadCloudflared(bin, { ...options, stallMs: 1_000 })).rejects.toThrow("cf-raw: nothing came for 1 seconds");
+    const stop = new AbortController();
+    await expect(downloadCloudflared(bin, { ...options, signal: stop.signal, progress: () => stop.abort(new Error("stopped by the person")) })).rejects.toThrow("cf-raw: stopped by the person");
+    expect(readdirSync(bin)).toEqual(["cloudflared"]);
+  });
+
   it("downloads once when asked twice at the same time, and not at all when there is one", async () => {
     const bin = temp();
     const options = { releases: base, platform: "linux" as const, arch: "x64", path: "", assets: { "linux-x64": { name: "cf-raw", sha256: sha(program) } } };
@@ -817,7 +1102,7 @@ describe.skipIf(!process.env.POTS_TEST_NETWORK)("the real cloudflared", { timeou
       const address = await tunnel.ensure();
       expect(address).toMatch(/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/);
       let body = "";
-      for (let i = 0; i < 10 && body !== "hello through the tunnel"; i++) {
+      for (let i = 0; i < WAIT_MS / 2_000 && body !== "hello through the tunnel"; i++) {
         body = await fetch(address)
           .then((response) => response.text())
           .catch(() => "");

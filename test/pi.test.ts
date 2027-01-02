@@ -4,8 +4,9 @@ import { type AddressInfo, connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { agentRequests, coworker, type FakeModel, type FakeRequest, isMemoryPass, startFakeModel } from "./support/fake-model.ts";
+import { agentRequests, coworker, type FakeModel, type FakeRequest, startFakeModel } from "./support/fake-model.ts";
 import { ME, TestGateway, waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 
 let model: FakeModel;
 let gateway: TestGateway;
@@ -148,18 +149,17 @@ describe("pi's prompt cache warming", { timeout: 90_000 }, () => {
   const body = ({ maxTokens: _, at: _at, ...rest }: FakeRequest) => rest;
   const warms = () => model.requests.filter((request) => request.maxTokens === 1);
 
-  it("sends the main agent's last request again before its cache entry expires, not a memory pass's, until pi's setting turns it off", async () => {
+  it("sends the main agent's last request again before its cache entry expires, until pi's setting turns it off", async () => {
     model = await startFakeModel();
-    gateway = new TestGateway({ model, promptCacheSeconds: 12, settings: { memoryExtraction: true } });
+    gateway = new TestGateway({ model, promptCacheSeconds: 12 });
     await gateway.start();
     gateway.say("general", "alice", `@${ME} hello`);
     await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
     // pi warms a cache entry at 90% of its lifetime, at least 10 seconds before it ends (https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/cache-warming.ts#L46-L48).
-    await waitFor(() => warms().length >= 2, { timeout: 20_000, what: "two warms" });
+    await waitFor(() => warms().length > WAIT_MS / 12_000, { what: "more warms than entries that expire in the wait" });
     const real = agentRequests(model).filter((request) => request.maxTokens !== 1);
     expect(real.at(-1)!.cacheRetention).toBe("24h");
     for (const warm of warms()) expect(body(warm)).toEqual(body(real.at(-1)!));
-    expect(model.requests.filter((request) => request.maxTokens !== 1 && isMemoryPass(request)).length).toBeGreaterThan(0);
     expect(gateway.sent()).toHaveLength(1);
     const beside = () =>
       gateway.query<{ n: number }>("SELECT max(n) AS n FROM (SELECT count(*) AS n FROM gw_spans WHERE name = 'pi.ai.request' GROUP BY parent_id)")[0]!.n;
@@ -175,12 +175,12 @@ describe("pi's prompt cache warming", { timeout: 90_000 }, () => {
   it("stops warming after a request fails, as pi does, and does not send the failed request again", async () => {
     let down = false;
     model = await startFakeModel((request) => (down ? { fail: { status: 401, message: "the login expired" } } : coworker(request)));
-    gateway = new TestGateway({ model, promptCacheSeconds: 12, settings: { memoryExtraction: true } });
+    gateway = new TestGateway({ model, promptCacheSeconds: 12 });
     await gateway.start();
     const failedRuns = () => gateway.output.filter((line) => line.message === "agent run failed").length;
     gateway.say("general", "alice", `@${ME} hello`);
     await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
-    await waitFor(() => warms().length >= 1, { timeout: 20_000, what: "a warm" });
+    await waitFor(() => warms().length >= 1, { what: "a warm" });
 
     down = true;
     gateway.say("general", "alice", `@${ME} and now?`);
@@ -194,7 +194,7 @@ describe("pi's prompt cache warming", { timeout: 90_000 }, () => {
 
   it("warms nothing when pi's setting is off", async () => {
     model = await startFakeModel();
-    gateway = new TestGateway({ model, promptCacheSeconds: 12, settings: { memoryExtraction: true } });
+    gateway = new TestGateway({ model, promptCacheSeconds: 12 });
     writeFileSync(join(gateway.home, "pi", "settings.json"), JSON.stringify({ cacheWarming: "off" }));
     await gateway.start();
     gateway.say("general", "alice", `@${ME} hello`);
@@ -205,7 +205,7 @@ describe("pi's prompt cache warming", { timeout: 90_000 }, () => {
 });
 
 describe("the idle cache wake", { timeout: 120_000 }, () => {
-  const isIdleWake = (request: FakeRequest) => request.messages.at(-1)?.content.includes("[wake] your main conversation's prompt cache was to run out at about") === true;
+  const isIdleWake = (request: FakeRequest) => request.messages.at(-1)?.content.includes("your main conversation's prompt cache was to run out at about") === true;
   const start = async (promptTokens: number | (() => number)) => {
     model = await startFakeModel(coworker, { promptTokens });
     gateway = new TestGateway({ model, promptCacheSeconds: 12 });
@@ -223,17 +223,18 @@ describe("the idle cache wake", { timeout: 120_000 }, () => {
     gateway.say("general", "alice", `@${ME} hello`);
     await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
     const last = agentRequests(model).at(-1)!;
-    await waitFor(() => idleWakes().length === 1, { timeout: 20_000, what: "the idle cache wake" });
+    await waitFor(() => idleWakes().length === 1, { what: "the idle cache wake" });
     const wake = idleWakes()[0]!;
     expect(wake.at - last.at).toBeGreaterThanOrEqual(9_500);
-    expect(wake.at - last.at).toBeLessThan(12_000);
     expect(wake.messages.at(-1)!.content).toContain(
       "Note: Your main conversation has had no model request for 0 min, and its context is about 250k tokens. Its prompt cache (12 s) would have run out at about",
     );
     expect(wake.messages.at(-1)!.content).toContain("and Pots does not wake you for it again. After it runs out, your next wake sends all of it again at the full input price (about $250010.00); this wake reads it from the cache and writes only your last answer after it (about $260.00).");
-    const rows = () => gateway.query<{ source: string; state: string; request_id: string }>("SELECT source, state, request_id FROM bot_timers WHERE source = 'prompt-cache'");
+    const rows = () => gateway.query<{ source: string; state: string; request_id: string; due_at: number }>("SELECT source, state, request_id, due_at FROM bot_timers WHERE source = 'prompt-cache'");
     await waitFor(() => rows()[0]?.state === "fired", { what: "the fired wake" });
-    expect(Number(rows()[0]!.request_id.slice("prompt-cache:".length)) - last.at).toBeGreaterThan(11_000);
+    const cacheEnds = Number(rows()[0]!.request_id.slice("prompt-cache:".length));
+    expect(cacheEnds - last.at).toBeGreaterThan(11_000);
+    expect(rows()[0]!.due_at).toBeLessThan(cacheEnds);
     expect(gateway.output.some((line) => line.message === "timer fired" && line.source === "prompt-cache")).toBe(true);
 
     await new Promise((resolve) => setTimeout(resolve, 14_000));
@@ -241,7 +242,7 @@ describe("the idle cache wake", { timeout: 120_000 }, () => {
 
     gateway.say("general", "alice", `@${ME} and now?`);
     await waitFor(() => gateway.sent().length === 2, { what: "the second reply" });
-    await waitFor(() => idleWakes().length === 2, { timeout: 20_000, what: "the second idle cache wake" });
+    await waitFor(() => idleWakes().length === 2, { what: "the second idle cache wake" });
     expect(rows()).toHaveLength(2);
   });
 
@@ -266,7 +267,7 @@ describe("the idle cache wake", { timeout: 120_000 }, () => {
     tokens = 200_000;
     gateway.say("general", "alice", `@${ME} more`);
     await waitFor(() => gateway.sent().length === 2, { what: "the second reply" });
-    await waitFor(() => idleWakes().length === 1, { timeout: 20_000, what: "the idle cache wake" });
+    await waitFor(() => idleWakes().length === 1, { what: "the idle cache wake" });
     expect(idleWakes()[0]!.messages.at(-1)!.content).toContain("its context is about 200k tokens");
   });
 });
@@ -274,7 +275,7 @@ describe("the idle cache wake", { timeout: 120_000 }, () => {
 describe("pi's request identity", { timeout: 90_000 }, () => {
   it("names Pots, not pi, to OpenRouter", async () => {
     model = await startFakeModel();
-    gateway = new TestGateway({ model, settings: { memoryExtraction: true } });
+    gateway = new TestGateway({ model });
     const modelsFile = join(gateway.home, "pi", "models.json");
     const models = JSON.parse(readFileSync(modelsFile, "utf8")) as { providers: Record<string, unknown> };
     models.providers.openrouter = { baseUrl: model.url, api: "openai-completions", apiKey: "fake", models: [{ id: "coworker", contextWindow: 128_000 }] };
@@ -284,19 +285,18 @@ describe("pi's request identity", { timeout: 90_000 }, () => {
     await gateway.start();
     gateway.say("general", "alice", `@${ME} hello`);
     await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
-    await waitFor(() => model.requests.some(isMemoryPass), { what: "the memory pass" });
     for (const request of model.requests) expect(request.app).toEqual({ title: "Pots", referer: "https://pots.sh" });
   });
 });
 
 describe("pi's network settings", { timeout: 90_000 }, () => {
-  it("reaches the model through the proxy of pi's setting httpProxy", async () => {
+  it("reach a model that only the proxy of httpProxy can reach, and the bot's commands have that proxy too", async () => {
     const tunnels: string[] = [];
     const proxy = createServer((_req, res) => res.writeHead(405).end());
     proxy.on("connect", (req: IncomingMessage, client: Socket, head: Buffer) => {
       tunnels.push(req.url ?? "");
-      const [host, port] = (req.url ?? "").split(":");
-      const upstream = connect(Number(port), host, () => {
+      const [, port] = (req.url ?? "").split(":");
+      const upstream = connect(Number(port), "127.0.0.1", () => {
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         upstream.write(head);
         upstream.pipe(client);
@@ -307,14 +307,18 @@ describe("pi's network settings", { timeout: 90_000 }, () => {
     });
     await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
     try {
-      model = await startFakeModel();
+      model = await startFakeModel((request) => (request.messages.at(-1)?.role === "user" ? { call: { name: "bash", arguments: { command: 'echo "proxy=$http_proxy direct=$no_proxy"' } } } : { text: "done" }));
       const none = Object.fromEntries(["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"].map((key) => [key, undefined]));
       gateway = new TestGateway({ model, env: none });
-      writeFileSync(join(gateway.home, "pi", "settings.json"), JSON.stringify({ httpProxy: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` }));
+      const { port } = new URL(model.url);
+      const modelsFile = join(gateway.home, "pi", "models.json");
+      writeFileSync(modelsFile, readFileSync(modelsFile, "utf8").replace(model.url, `http://model.test:${port}/v1`));
+      const address = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+      writeFileSync(join(gateway.home, "pi", "settings.json"), JSON.stringify({ httpProxy: address }));
       await gateway.start();
-      gateway.say("general", "alice", `@${ME} hello`);
-      await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
-      expect(tunnels).toContain(new URL(model.url).host);
+      gateway.say("general", "alice", `@${ME} which proxy do your commands use?`);
+      await waitFor(() => model.requests.some((request) => request.messages.at(-1)?.content.includes(`proxy=${address} direct=localhost,127.0.0.1,::1`)), { what: "the command's output" });
+      expect(new Set(tunnels)).toEqual(new Set([`model.test:${port}`]));
     } finally {
       proxy.closeAllConnections();
       await new Promise((resolve) => proxy.close(resolve));

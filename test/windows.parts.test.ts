@@ -1,17 +1,19 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { deflateRawSync } from "node:zlib";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScreenLeases } from "../src/agent/screen.ts";
 import { decodeVncPasswordFile, KEYSYM, openKeyPresser, type VncTarget } from "../src/pages/rfb.ts";
-import { adminDir, isElevated, registrationScript, runThroughTask, serveRequests, writeAdminLauncher } from "../src/windows/admin.ts";
+import { adminDir, adminTaskProblem, isElevated, registrationScript, runAsAdmin, runThroughTask, serveRequests, setupAdmin, writeAdminLauncher } from "../src/windows/admin.ts";
 import { listenerOf, type LockSystem, parseTasklist, PIN_FILE, WindowsLock } from "../src/windows/lock.ts";
-import { ensureUltraVnc, type OwnVnc, ultraVncPassword, ultraVncSettings, unzipEntry, type UltraVncRelease } from "../src/windows/ultravnc.ts";
+import { wscriptArguments } from "../src/windows/launcher.ts";
+import { ensureUltraVnc, type OwnVnc, PotsVnc, ultraVncDir, ultraVncPassword, ultraVncSettings, unzipEntry, type UltraVncRelease } from "../src/windows/ultravnc.ts";
 import { waitFor } from "./support/gateway.ts";
 import { FakeVnc } from "./support/vnc.ts";
 
@@ -133,13 +135,12 @@ describe("pots admin's requests", () => {
       const child = spawn(process.execPath, ["-e", ""]);
       child.on("exit", () => resolve(child.pid!));
     });
-    writeFileSync(join(dir, "old.json"), JSON.stringify({ argv: [process.execPath, "-e", "setTimeout(() => {}, 30_000)"], cwd: home, env: process.env, caller: gone }));
+    writeFileSync(join(dir, "old.json"), JSON.stringify({ argv: [process.execPath, "-e", "require('node:fs').writeFileSync('ran', ''); setTimeout(() => {}, 30_000)"], cwd: home, env: process.env, caller: gone }));
     writeFileSync(join(dir, "left.out"), "");
     utimesSync(join(dir, "left.out"), new Date(Date.now() - 2 * 86_400_000), new Date(Date.now() - 2 * 86_400_000));
-    const started = Date.now();
     await serveRequests(home);
-    expect(Date.now() - started).toBeLessThan(10_000);
-    expect(existsSync(join(dir, "old.exit"))).toBe(true);
+    expect(existsSync(join(home, "ran"))).toBe(false);
+    expect(readFileSync(join(dir, "old.exit"), "utf8")).toBe("1");
     expect(existsSync(join(dir, "left.out"))).toBe(false);
   });
 
@@ -163,18 +164,104 @@ describe("pots admin's requests", () => {
     const script = registrationScript("C:\\Users\\ada\\.pots\\bin\\admin.vbs", ["C:\\Users\\ada\\.pots\\admin", "C:\\Users\\ada\\.pots\\bin"]);
     expect(script).toContain(`New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '"C:\\Users\\ada\\.pots\\bin\\admin.vbs"'`);
     expect(script).toContain("New-ScheduledTaskPrincipal -UserId $me.Name -LogonType Interactive -RunLevel Highest");
-    expect(script).toContain(`icacls 'C:\\Users\\ada\\.pots\\bin' /inheritance:r /grant:r ("*" + $me.User.Value + ":(OI)(CI)F") '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'`);
+    expect(script).toContain(`icacls 'C:\\Users\\ada\\.pots\\bin' /inheritance:r /grant:r ('*' + $me.User.Value + ':(OI)(CI)F') '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'`);
     expect(script).toContain("-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel");
     expect(script).toContain("Register-ScheduledTask -TaskName 'Pots admin'");
   });
 
+  const windowsFolder = (vbscript: boolean) => {
+    const windows = temp();
+    mkdirSync(join(windows, "System32"));
+    if (vbscript) writeFileSync(join(windows, "System32", "vbscript.dll"), "");
+    vi.stubEnv("SystemRoot", windows);
+  };
+  afterEach(() => vi.unstubAllEnvs());
+  const entry = fileURLToPath(new URL("../src/cli/pots.ts", import.meta.url));
+
   it("writes a launcher that runs this node and this copy of pots, so the task follows an upgrade without a new prompt", () => {
+    windowsFolder(true);
     const bin = join(home, "bin");
-    const bytes = readFileSync(writeAdminLauncher(bin, home));
-    expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xfe]);
-    const text = bytes.subarray(2).toString("utf16le");
-    expect(text).toContain(`""${process.execPath}"" ""${fileURLToPath(new URL("../src/cli/pots.ts", import.meta.url))}"" admin --serve`);
-    expect(text).toContain(`shell.Environment("Process")("POTS_HOME") = "${home}"`);
+    const launcher = writeAdminLauncher(bin, home);
+    expect(launcher).toBe(join(bin, "admin.vbs"));
+    const text = [
+      `' Written by Pots. Task Scheduler's task "Pots admin" runs it, with the highest privileges, when pots admin asks.`,
+      'Set shell = CreateObject("WScript.Shell")',
+      `shell.Environment("Process")("POTS_HOME") = "${home}"`,
+      `WScript.Quit shell.Run("""${process.execPath}"" ""${entry}"" admin --serve", 0, True)`,
+      "",
+    ].join("\r\n");
+    expect(readFileSync(launcher).equals(Buffer.from(`\ufeff${text}`, "utf16le"))).toBe(true);
+  });
+
+  it("writes the launcher in JScript on a Windows without VBScript, and has the task name that engine", () => {
+    windowsFolder(false);
+    const bin = join(home, "bin");
+    const launcher = writeAdminLauncher(bin, home);
+    expect(launcher).toBe(join(bin, "admin.js"));
+    expect(readdirSync(bin)).toEqual(["admin.js"]);
+    const text = readFileSync(launcher, "ascii");
+    expect(text).toContain(`shell.Run(${JSON.stringify(`"${process.execPath}" "${entry}" admin --serve`)}, 0, true)`);
+    expect(text).toContain(`.Item("POTS_HOME") = ${JSON.stringify(home)};`);
+    expect(registrationScript(launcher, [])).toContain(`New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//Nologo //E:JScript "${launcher}"'`);
+  });
+
+  describe.skipIf(process.platform === "win32")("on a Windows without VBScript", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    let calls: string;
+    const taskShows = (xml: string | Buffer | undefined) => {
+      const tools = temp();
+      calls = join(tools, "calls");
+      if (xml !== undefined) writeFileSync(join(tools, "xml"), xml);
+      writeFileSync(join(tools, "schtasks"), `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in *xml) exec /bin/cat '${join(tools, "xml")}';; esac\n`, { mode: 0o755 });
+      vi.stubEnv("PATH", tools);
+      windowsFolder(false);
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    };
+    afterEach(() => void Object.defineProperty(process, "platform", platform));
+    const xml = (args: string) => `<?xml version="1.0" encoding="UTF-16"?>\r\n<Exec><Command>wscript.exe</Command><Arguments>${args}</Arguments></Exec>`;
+    const vbs = xml('"C:\\Users\\me\\.pots\\bin\\admin.vbs"');
+    const js = xml(wscriptArguments("C:\\Users\\me\\.pots\\bin\\admin.js"));
+
+    it.each([
+      ["runs a .vbs file", vbs],
+      ["runs a .vbs file, in UTF-16", Buffer.from(`\ufeff${vbs}`, "utf16le")],
+      ["cannot be read", undefined],
+    ])("does not start a task that %s, and says how to make it again", async (_, shown) => {
+      taskShows(shown);
+      await expect(runAsAdmin(["whoami"], { home })).rejects.toThrow("pots admin --setup makes the task again, without VBScript");
+      await setupAdmin(() => {}, home);
+      expect(readFileSync(calls, "utf8")).not.toContain("/run");
+    });
+
+    it("does not start a task that is off, and says what turns it off", async () => {
+      taskShows(Buffer.from(`\ufeff${js}<Settings><Hidden>false</Hidden><Enabled>false</Enabled></Settings>`, "utf16le"));
+      await expect(runAsAdmin(["whoami"], { home })).rejects.toThrow("A security program (antivirus) such as 360 can turn it off");
+      expect(readFileSync(calls, "utf8")).not.toContain("/run");
+    });
+
+    it.each([
+      ["one byte a character", js],
+      ["UTF-16", Buffer.from(`\ufeff${js}`, "utf16le")],
+    ])("uses a task that names the JScript engine, shown in %s", (_, shown) => {
+      taskShows(shown);
+      expect(adminTaskProblem()).toBeUndefined();
+    });
+  });
+
+  it.runIf(process.platform === "win32" && isElevated())("serves a request through the JScript launcher, with a home whose name is not ASCII", async () => {
+    home = join(home, "张三's home");
+    windowsFolder(false);
+    const launcher = writeAdminLauncher(join(home, "bin"), home);
+    vi.unstubAllEnvs();
+    let out = "";
+    const code = await runThroughTask([process.execPath, "-e", "console.log('served'); process.exit(3)"], {
+      home,
+      start: async () => void (await promisify(execFile)("wscript.exe", ["//B", wscriptArguments(launcher)], { windowsVerbatimArguments: true })),
+      out: (chunk) => (out += chunk.toString()),
+      err: () => {},
+    });
+    expect(code).toBe(3);
+    expect(out.trim()).toBe("served");
   });
 });
 
@@ -183,18 +270,28 @@ describe("UltraVNC", () => {
   let base: string;
   const served = new Map<string, Buffer>();
   let requests = 0;
+  let piece: { bytes: number; everyMs: number } | undefined;
+  let silent = false;
   beforeEach(async () => {
     requests = 0;
+    piece = undefined;
+    silent = false;
     server = createServer((req, res) => {
       requests++;
+      if (silent) return;
       const body = served.get(req.url ?? "");
       if (!body) return void res.writeHead(404).end();
-      res.writeHead(200, { "content-length": body.length }).end(body);
+      res.writeHead(200, { "content-length": body.length });
+      if (!piece) return void res.end(body);
+      const { bytes, everyMs } = piece;
+      const send = (at: number) => (res.destroyed ? undefined : at >= body.length ? res.end() : res.write(body.subarray(at, at + bytes), () => setTimeout(send, everyMs, at + bytes)));
+      send(0);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   });
   afterEach(async () => {
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -229,6 +326,45 @@ describe("UltraVNC", () => {
     await expect(ensureUltraVnc(other, { release: { ...release, files: { "x64/ddengine64.dll": "0".repeat(64) } }, version: "9.9" })).rejects.toThrow("the UltraVNC archive has no x64/ddengine64.dll");
     await expect(ensureUltraVnc(other, { release: { ...release, url: `${base}/missing.zip` }, version: "9.9" })).rejects.toThrow("could not download UltraVNC 9.9");
     expect(readdirSync(other)).toEqual([]);
+  });
+
+  it("takes a slow download, says how far it is, and gives up on one that stands still", async () => {
+    served.set("/uvnc.zip", archive);
+    const release: UltraVncRelease = { url: `${base}/uvnc.zip`, sha256: sha(archive), files: { "x64/winvnc.exe": sha(program) } };
+    piece = { bytes: Math.ceil(archive.length / 10), everyMs: 100 };
+    const told: number[] = [];
+    const dir = await ensureUltraVnc(temp(), { release, version: "slow", stallMs: 2_000, progress: ({ received, total }) => told.push(received / total!) });
+    expect(readdirSync(dir)).toEqual(["winvnc.exe"]);
+    expect(told.length).toBeGreaterThan(5);
+    expect(told.at(-1)).toBe(1);
+    piece = { bytes: 5, everyMs: 5_000 };
+    const bin = temp();
+    await expect(ensureUltraVnc(bin, { release, version: "still", stallMs: 1_000 })).rejects.toThrow(`could not download UltraVNC still from ${base}/uvnc.zip: nothing came for 1 seconds`);
+    expect(readdirSync(bin)).toEqual([]);
+  });
+
+  it("tells who has to answer by a time how far UltraVNC's download is, and goes on with it to the end", async () => {
+    served.set("/uvnc.zip", archive);
+    const release: UltraVncRelease = { url: `${base}/uvnc.zip`, sha256: sha(archive), files: { "x64/winvnc.exe": sha(program) } };
+    piece = { bytes: Math.ceil(archive.length / 10), everyMs: 200 };
+    const bin = temp();
+    const vnc = new PotsVnc({ home: temp(), bin, secrets: temp(), release });
+    await expect(vnc.acquire({ due: AbortSignal.timeout(100) })).rejects.toMatchObject({
+      controlCode: "downloading",
+      message: expect.stringMatching(/^still downloading UltraVNC, Pots' VNC server \(\d+ of \d+ MB\)$/),
+    });
+    await waitFor(() => existsSync(join(ultraVncDir(bin), "winvnc.exe")));
+    expect(requests).toBe(1);
+  });
+
+  it("tells the progress of the download that runs now, not of one that failed before it", async () => {
+    const big = Buffer.alloc(2_000_000, "x");
+    const whole = zip({ "x64/winvnc.exe": { data: big, stored: true } });
+    served.set("/uvnc.zip", Buffer.concat([whole.subarray(0, -1), Buffer.from("?")]));
+    const vnc = new PotsVnc({ home: temp(), bin: temp(), secrets: temp(), release: { url: `${base}/uvnc.zip`, sha256: sha(whole), files: { "x64/winvnc.exe": sha(big) } } });
+    await expect(vnc.acquire({ due: new AbortController().signal })).rejects.toThrow("does not match its SHA-256");
+    silent = true;
+    await expect(vnc.acquire({ due: AbortSignal.timeout(100) })).rejects.toMatchObject({ controlCode: "downloading", message: "still downloading UltraVNC, Pots' VNC server (0 MB)" });
   });
 
   it("writes its password as UltraVNC reads it, and settings that keep it on this computer", () => {
@@ -741,11 +877,11 @@ describe("Windows' lock screen", () => {
       const taken = leases.take("windows", holder);
       const lock = new WindowsLock({ vnc: () => vnc, leases: () => leases, screen: "windows", secretsDir: secrets, stateDir: lockState, system, relockCheckMs: 60_000, now });
       expect(await lock.beforeScreen(held)).toMatchObject({ unlocked: true });
-      const before = statSync(owedFile()).ino;
+      const before = statSync(owedFile(), { bigint: true }).ino;
       clock += 70_000;
       await lock.checkRelock();
       expect(owed().at).toBe(clock);
-      expect(statSync(owedFile()).ino).not.toBe(before);
+      expect(statSync(owedFile(), { bigint: true }).ino).not.toBe(before);
       expect(readdirSync(lockState).filter((name) => name.endsWith(".part"))).toEqual([]);
       await lock.stop();
       if (taken.ok) taken.done();

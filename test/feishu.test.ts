@@ -1,12 +1,19 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { Effect } from "effect";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openDatabase } from "../src/agent/agent.ts";
 import { createChannel } from "../src/channels/feishu/index.ts";
-import type { ChannelAdapter, ChannelSink, Happening } from "../src/core/channel.ts";
+import { type ChannelAdapter, type ChannelSink, type ConnectionChange, type Happening, NotSent, Unclear } from "../src/core/channel.ts";
+import { noAnswer } from "../src/core/not-connected.ts";
+import { MessageLog } from "../src/gateway/log.ts";
 import { Bytes, FakeFeishu, Reply, Stall } from "./support/feishu.ts";
+import { FakeDocs, mention, said } from "./support/feishu-docs.ts";
 import { trackPresses } from "./support/buttons.ts";
+import { TEST_MS, WAIT_MS } from "./support/limits.ts";
+import { missedSince } from "./support/missed.ts";
 
 const GROUP = "oc_group0000000000000000000000001";
 const DM = "oc_dm00000000000000000000000000001";
@@ -15,6 +22,8 @@ const THREADED = "oc_thread000000000000000000000001";
 const ALICE = "ou_alice";
 const BOB = "ou_bob";
 const TIME = 1_764_750_000_000;
+const DOC = "doxcnDoc00000000000000000000001";
+const DOC_PLACE = `feishu:doc/docx/${DOC}`;
 
 let eventCount = 0;
 
@@ -60,8 +69,6 @@ function apiMessage(fields: Record<string, unknown>) {
 
 function memorySink(
   options: {
-    lastAlive?: number;
-    newest?: Record<string, string>;
     logged?: Record<string, unknown[]>;
     threads?: Record<string, string[]>;
     places?: string[];
@@ -72,28 +79,30 @@ function memorySink(
   const events: { id: string; raw: any }[] = [];
   const logs: string[] = [];
   const sending: string[] = [];
+  const changes: ConnectionChange[] = [];
   const sink: ChannelSink = {
     receive: async (id, raw) => {
       await options.hold?.();
       if (options.fail?.(id)) throw new Error("database is locked");
       if (!events.some((event) => event.id === id)) events.push({ id, raw: JSON.parse(JSON.stringify(raw)) });
     },
-    newestMessage: async (place) => options.newest?.[place],
+    store: (id, raw) => sink.receive(id, raw) as Promise<void>,
+    connection: (change) => void changes.push(change),
+    firstStart: true,
     logged: async (message) => options.logged?.[message] ?? [],
     sending: async (place) => void sending.push(place),
     threads: async (place) => options.threads?.[place] ?? [],
     places: async () => options.places ?? [],
-    lastAlive: () => options.lastAlive,
     form: async () => undefined,
     formOpened: async () => {},
     formOpening: async () => undefined,
     log: (text, data) => logs.push(`${text} ${JSON.stringify(data ?? {})}`),
   };
-  return { sink, events, logs, sending };
+  return { sink, events, logs, sending, changes };
 }
 
-async function until(check: () => boolean, ms = 5000): Promise<void> {
-  for (const end = Date.now() + ms; !check(); await sleep(10)) {
+async function until(check: () => boolean): Promise<void> {
+  for (const end = Date.now() + WAIT_MS; !check(); await sleep(10)) {
     if (Date.now() > end) throw new Error("timed out");
   }
 }
@@ -144,18 +153,18 @@ async function fakeFeishu(): Promise<FakeFeishu> {
   return fake;
 }
 
-async function connect(options: Parameters<typeof memorySink>[0] & { fake?: FakeFeishu; dir?: string; secret?: string; domain?: string; requestMs?: number } = {}) {
+async function connect(options: Parameters<typeof memorySink>[0] & { fake?: FakeFeishu; dir?: string; secret?: string; domain?: string; requestMs?: number; chatTyping?: boolean } = {}) {
   const fake = options.fake ?? (await fakeFeishu());
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), "pots-feishu-"));
   if (!options.dir) cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, "feishu.env"), `FEISHU_APP_ID=${fake.appId}\nFEISHU_APP_SECRET=${options.secret ?? fake.appSecret}\n`);
   const envLogs: string[] = [];
   const channel = await createChannel(
-    { id: "feishu", type: "feishu", secrets: join(dir, "feishu.env"), domain: options.domain ?? fake.url },
+    { id: "feishu", type: "feishu", secrets: join(dir, "feishu.env"), domain: options.domain ?? fake.url, chatTyping: options.chatTyping },
     { botDir: dir, botName: "Pots", log: (text, data) => envLogs.push(`${text} ${JSON.stringify(data ?? {})}`) },
     options.requestMs,
   );
-  const { sink, events, logs, sending } = memorySink(options);
+  const { sink, events, logs, sending, changes } = memorySink(options);
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
@@ -174,7 +183,7 @@ async function connect(options: Parameters<typeof memorySink>[0] & { fake?: Fake
     const { stored } = await push([event]);
     return channel.translate(stored[0]!.raw);
   };
-  return { fake, channel, sink, events, logs, envLogs, sending, push, one, dir, stop };
+  return { fake, channel, sink, events, logs, changes, envLogs, sending, push, one, dir, stop };
 }
 
 describe("Feishu channel: receiving", () => {
@@ -219,10 +228,67 @@ describe("Feishu channel: receiving", () => {
     void Promise.allSettled(acks);
   });
 
-  it("stores nothing for an event it does not handle, and acks it", async () => {
-    const { fake, events } = await connect();
-    expect(await fake.push(pushed("im.message.message_read_v1", { reader: {} }))).toEqual({ code: 200 });
-    expect(events).toEqual([]);
+  it("gives the read receipt of the bot's DMs as a receipt of each message", async () => {
+    const { one, channel, fake } = await connect();
+    await one(received({ message_id: "om_dm1", chat_id: DM, chat_type: "p2p" }));
+    const sent = await channel.send(`feishu:#${DM}`, "ready?", "send-1");
+    const id = sent.message.split("/").at(-1)!;
+    const readAt = TIME + 60_000;
+    const receipts = await one(
+      pushed("im.message.message_read_v1", {
+        reader: { reader_id: { union_id: "on_x", user_id: "u1", open_id: ALICE }, read_time: String(readAt), tenant_key: "tenant" },
+        message_id_list: [id, "om_earlier"],
+      }),
+    );
+    expect(receipts).toMatchObject([
+      { kind: "receipt", at: readAt, place: { address: `feishu:#${DM}`, kind: "dm" }, message: sent.message, person: { address: `feishu:@${ALICE}`, name: "Alice" }, fromMe: false, text: "read" },
+      { kind: "receipt", message: `feishu:#${DM}/om_earlier`, text: "read" },
+    ]);
+    expect(receipts.map((receipt) => (receipt.raw as { message_id_list: string[] }).message_id_list)).toEqual([[id], ["om_earlier"]]);
+    expect(fake.requested("GET", "/im/v1/messages/.*")).toEqual([]);
+  });
+
+  it("gives an event it has no word for by Feishu's name for it, with who did it and its data: a person given access to a document", async () => {
+    const { push, channel } = await connect();
+    const added = {
+      file_type: "docx",
+      file_token: "doxcnTestToken",
+      operator_id: { union_id: "on_bob", user_id: "u2", open_id: BOB },
+      user_list: [{ union_id: "on_bot", open_id: "ou_bot" }],
+      chat_list: [],
+    };
+    const { stored, acks } = await push([pushed("drive.file.permission_member_added_v1", added)]);
+    expect(acks).toEqual([{ code: 200 }]);
+    expect(stored[0]!.id).toMatch(/^drive\.file\.permission_member_added_v1:ev-/);
+    expect(JSON.stringify(stored)).not.toContain("verification-token");
+    expect(await channel.translate(stored[0]!.raw)).toEqual([
+      { kind: "other", at: TIME, person: { address: `feishu:@${BOB}`, name: "Bob" }, fromMe: false, text: "drive.file.permission_member_added_v1", raw: added },
+    ]);
+  });
+
+  it("gives the bot's own doing in such an event as its own, and the chat the event names as its place", async () => {
+    const { one } = await connect();
+    const [own] = await one(pushed("drive.notice.comment_add_v1", { comment_id: "7", notice_meta: { from_user_id: { open_id: "ou_bot" } } }));
+    expect(own).toMatchObject({ kind: "other", person: { address: "feishu:@ou_bot" }, fromMe: true });
+    const [entered] = await one(pushed("im.chat.access_event.bot_p2p_chat_entered_v1", { chat_id: DM, operator_id: { open_id: ALICE }, last_message_id: "om_1" }));
+    expect(entered).toMatchObject({ kind: "other", place: { address: `feishu:#${DM}`, kind: "dm" }, person: { address: `feishu:@${ALICE}` }, text: "im.chat.access_event.bot_p2p_chat_entered_v1" });
+    const [edited] = await one(pushed("drive.file.edit_v1", { file_type: "docx", file_token: "doxcnTestToken", operator_id_list: [{ open_id: BOB }], subscriber_id_list: [{ open_id: ALICE }] }, String(TIME * 1000)));
+    expect(edited).toMatchObject({ kind: "other", at: TIME, person: { address: `feishu:@${BOB}` } });
+    const [profile] = await one(pushed("contact.user.updated_v3", { object: { open_id: ALICE, name: "Alice" }, old_object: { name: "Al" } }));
+    expect(profile).not.toHaveProperty("person");
+  });
+
+  it("stores an event in Feishu's old format, which has no header, by its uuid and without the token", async () => {
+    const { push, channel } = await connect();
+    const event = { app_id: "cli_a1b2c3d4e5f60718", tenant_key: "tenant", type: "approval_instance", approval_code: "7C468A54", instance_code: "81D31358", status: "APPROVED", operate_time: "1764750000000", instance_operate_time: "1764750000000", uuid: "of-the-instance" };
+    const old = { ts: "1764750000.7171419", uuid: "41b5f371157e3d5341b38b20396e77e3", token: "verification-token-not-for-the-log", type: "event_callback", event };
+    const { stored, acks } = await push([old, old], 1);
+    expect(acks).toEqual([{ code: 200 }, { code: 200 }]);
+    expect(stored.map((each) => each.id)).toEqual(["approval_instance:41b5f371157e3d5341b38b20396e77e3"]);
+    expect(JSON.stringify(stored)).not.toContain("verification-token");
+    expect(await channel.translate(stored[0]!.raw)).toEqual([{ kind: "other", at: 1764750000717, fromMe: false, text: "approval_instance", raw: event }]);
+    const [task] = await channel.translate((await push([{ ...old, uuid: "t1", event: { ...event, type: "approval_task", open_id: ALICE, user_id: "u1", task_id: "9" } }])).stored[0]!.raw);
+    expect(task).toMatchObject({ kind: "other", text: "approval_task", person: { address: `feishu:@${ALICE}`, name: "Alice" } });
   });
 
   it("translates a DM that mentions the bot, with the names from the mentions and the contacts API", async () => {
@@ -331,14 +397,14 @@ describe("Feishu channel: receiving", () => {
 
     fake.route("GET", "/im/v1/messages/om_f1/resources/file_v3_1", (request) => (request.query.get("type") === "file" ? new Bytes(new TextEncoder().encode("PDF!")) : new Reply(400, { code: 234003, msg: "File not in msg." })));
     const chunks: Uint8Array[] = [];
-    for await (const chunk of (await channel.fetchFile!(file!.files![0]!, AbortSignal.timeout(5000))) as AsyncIterable<Uint8Array>) chunks.push(chunk);
+    for await (const chunk of (await channel.fetchFile!(file!.files![0]!, AbortSignal.timeout(WAIT_MS))) as AsyncIterable<Uint8Array>) chunks.push(chunk);
     expect(Buffer.concat(chunks).toString()).toBe("PDF!");
     const json = JSON.stringify({ code: 7, msg: "a JSON file" });
     fake.route("GET", "/im/v1/messages/om_f1/resources/file_json", () => new Bytes(new TextEncoder().encode(json), "application/json"));
     const parts: Uint8Array[] = [];
-    for await (const chunk of (await channel.fetchFile!({ url: "feishu-file:om_f1/file_json?type=file" }, AbortSignal.timeout(5000))) as AsyncIterable<Uint8Array>) parts.push(chunk);
+    for await (const chunk of (await channel.fetchFile!({ url: "feishu-file:om_f1/file_json?type=file" }, AbortSignal.timeout(WAIT_MS))) as AsyncIterable<Uint8Array>) parts.push(chunk);
     expect(Buffer.concat(parts).toString()).toBe(json);
-    await expect(channel.fetchFile!({ url: "feishu-file:om_f1/other?type=file" }, AbortSignal.timeout(5000))).rejects.toThrow(/HTTP 404, code 404/);
+    await expect(channel.fetchFile!({ url: "feishu-file:om_f1/other?type=file" }, AbortSignal.timeout(WAIT_MS))).rejects.toThrow(/HTTP 404, code 404/);
   });
 
   it("gives a recall as a delete, and system messages as system events", async () => {
@@ -389,14 +455,56 @@ describe("Feishu channel: receiving", () => {
     expect(removed).toMatchObject({ kind: "reaction_removed", message: `feishu:#${DM}/om_old`, fromMe: true, person: { address: "feishu:@ou_bot" }, text: "DONE" });
   });
 
-  it("does not hold up the events after a reaction, or the stop, when the lookup of its message's chat hangs", async () => {
-    const { fake, events, stop } = await connect();
+  it("logs an app's Typing as working, without marking the chat as seen", async () => {
+    const { one, fake } = await connect();
+    const sql = await openDatabase(":memory:");
+    cleanup.push(() => sql.close());
+    const log = await Effect.runPromise(MessageLog.pipe(Effect.provide(MessageLog.layer(sql))));
+    const apply = async (event: ReturnType<typeof pushed>) => {
+      await Effect.runPromise(log.addInbox("feishu", event.header.event_id, event));
+      return Effect.runPromise(log.apply("feishu", event.header.event_id, await one(event)));
+    };
+    const message = "om_typing";
+    const place = `feishu:#${GROUP}`;
+    const address = `${place}/${message}`;
+    const end = { at: TIME + 120, id: 100 };
+    const reaction = (operator: Record<string, unknown>, emoji: string, step: number, adding = true) => pushed(
+      adding ? "im.message.reaction.created_v1" : "im.message.reaction.deleted_v1",
+      { message_id: message, action_time: String(TIME + step), reaction_type: { emoji_type: emoji }, ...operator },
+    );
+    const own = { operator_type: "app", app_id: fake.appId };
+    const other = { operator_type: "app", app_id: "cli_fedcba9876543210" };
+    await apply(received({ message_id: message }));
+    expect(await apply(reaction(other, "Typing", 1))).toEqual([]);
+    expect(await apply(reaction(other, "Typing", 2, false))).toEqual([]);
+    expect(await apply(reaction(own, "Typing", 3))).toEqual([]);
+    expect(await apply(reaction(own, "Typing", 4, false))).toEqual([]);
+    expect(await sql.all("SELECT kind, person, message, at, from_me, text, wake FROM gw_events WHERE kind = 'state' ORDER BY at")).toEqual([
+      { kind: "state", person: "feishu:@cli_fedcba9876543210", message: address, at: TIME + 1, from_me: 0, text: "working_started", wake: "log" },
+      { kind: "state", person: "feishu:@cli_fedcba9876543210", message: address, at: TIME + 2, from_me: 0, text: "working_stopped", wake: "log" },
+      { kind: "state", person: "feishu:@ou_bot", message: address, at: TIME + 3, from_me: 1, text: "working_started", wake: "self" },
+      { kind: "state", person: "feishu:@ou_bot", message: address, at: TIME + 4, from_me: 1, text: "working_stopped", wake: "self" },
+    ]);
+    expect(await Effect.runPromise(log.unseen(place, end, end))).toEqual([address]);
+
+    const person = { operator_type: "user", user_id: { open_id: ALICE } };
+    expect(await apply(reaction(person, "Typing", 5))).toMatchObject([{ kind: "reaction_added", text: "Typing" }]);
+    expect(await apply(reaction(other, "OK", 6, false))).toMatchObject([{ kind: "reaction_removed", text: "OK" }]);
+    await apply(reaction(own, "OK", 7));
+    expect(await Effect.runPromise(log.unseen(place, end, end))).toEqual([]);
+  });
+
+  it("stores a reaction, and does not hold up the stop, when the lookup of its message's chat hangs", async () => {
+    const { fake, events, stop } = await connect({ requestMs: 2 * TEST_MS });
     fake.route("GET", "/im/v1/messages/om_hang", () => new Promise(() => {}));
-    void fake.push(pushed("im.message.reaction.created_v1", { message_id: "om_hang", reaction_type: { emoji_type: "OK" }, operator_type: "user", user_id: { open_id: ALICE }, action_time: String(TIME) }));
-    await until(() => fake.requested("GET", "/im/v1/messages/om_hang").length === 1);
-    const started = Date.now();
-    await stop();
-    expect(Date.now() - started).toBeLessThan(2_000);
+    const noLimitEnds = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => new AbortController().signal);
+    try {
+      void fake.push(pushed("im.message.reaction.created_v1", { message_id: "om_hang", reaction_type: { emoji_type: "OK" }, operator_type: "user", user_id: { open_id: ALICE }, action_time: String(TIME) }));
+      await until(() => fake.requested("GET", "/im/v1/messages/om_hang").length === 1);
+      await stop();
+    } finally {
+      noLimitEnds.mockRestore();
+    }
     expect(events.map((event) => event.id)).toEqual([`reaction:created:om_hang:${ALICE}:OK:${TIME}`]);
   });
 
@@ -501,6 +609,545 @@ describe("Feishu channel: receiving", () => {
   });
 });
 
+describe("Feishu channel: choices", () => {
+  const chat = `feishu:#${GROUP}`;
+  const choice = (n: number, label: string, button: Record<string, unknown> = {}) => ({
+    tag: "column",
+    elements: [{ tag: "button", text: { tag: "plain_text", content: label }, behaviors: [{ type: "callback", value: { id: `once:choice:${n}`, choice: label } }], ...button }],
+  });
+  const card = (markdown: string, ...columns: unknown[]) => ({
+    schema: "2.0",
+    config: { update_multi: true },
+    body: { elements: [{ tag: "markdown", content: markdown }, { tag: "column_set", flex_mode: "flow", columns }] },
+  });
+
+  it("sends choices in a chat as a card with the text and a single-use button for each, the same card again for the same send, and logs the whole text", async () => {
+    const { channel, fake } = await connect();
+    fake.route("POST", "/im/v1/messages", (request) =>
+      apiMessage({
+        message_id: "om_ask",
+        msg_type: request.body.msg_type,
+        body: { content: JSON.stringify({ title: "", elements: [[{ tag: "text", text: "Post it?" }], [{ tag: "button", text: "发" }]] }) },
+        sender: { id: fake.appId, id_type: "app_id", sender_type: "app" },
+      }),
+    );
+    const choices = ["发", "改一下", "不发"];
+    expect(channel.buttons!(chat, "Which?", choices)).toBe(true);
+    expect(channel.buttons!(`feishu:@${ALICE}`, "Which?", choices)).toBe(true);
+    const sent = await channel.send(chat, "Post it?\nAsk <feishu:@ou_bob> first.", "send-c", undefined, choices);
+    const [request] = fake.requested("POST", "/im/v1/messages");
+    expect(request!.body).toMatchObject({ receive_id: GROUP, msg_type: "interactive" });
+    expect(JSON.parse(request!.body.content)).toEqual(card("Post it?  \nAsk <at id=ou_bob></at> first.", choice(1, "发"), choice(2, "改一下"), choice(3, "不发")));
+    const [own] = await channel.translate(sent.raw);
+    expect(own).toMatchObject({ kind: "message", fromMe: true, sendId: "send-c", message: `${chat}/om_ask`, text: "Post it?\nAsk ou_bob first.\n[button: 发]\n[button: 改一下]\n[button: 不发]" });
+    expect((own!.raw as { body: { content: string } }).body.content).toBe(request!.body.content);
+
+    await channel.send(chat, "Post it?\nAsk <feishu:@ou_bob> first.", "send-c", undefined, choices);
+    expect(fake.requested("POST", "/im/v1/messages")[1]!.body).toEqual(request!.body);
+  });
+
+  it("wakes on the first press with the choice's label and who chose it, marks it on the card, and only logs a later press", async () => {
+    const logged: Record<string, unknown[]> = {};
+    const { channel, fake, sink, events, one } = await connect({ logged });
+    const presses = trackPresses(sink);
+    await one(received({ text: "hello" }));
+    const sent = await channel.send(chat, "Post it?", "send-c", undefined, ["发", "不发"]);
+    const [own] = await channel.translate(sent.raw);
+    logged[sent.message] = [own!.raw];
+    const press = (n: number, label: string, who: string) =>
+      pushed(
+        "card.action.trigger",
+        { operator: { open_id: who }, context: { open_chat_id: GROUP, open_message_id: sent.message.split("/").at(-1) }, action: { tag: "button", value: { id: `once:choice:${n}`, choice: label } } },
+        String(TIME * 1000),
+      );
+
+    const marked = card("Post it?", choice(1, "发", { disabled: true }), choice(2, "不发", { disabled: true, text: { tag: "plain_text", content: "✓ 不发 — Alice" } }));
+    expect(await fake.push(press(2, "不发", ALICE))).toEqual({ code: 200, data: { card: { type: "raw", data: marked } } });
+    expect(await channel.translate(events.at(-1)!.raw)).toMatchObject([
+      { kind: "interaction", message: sent.message, person: { address: `feishu:@${ALICE}`, name: "Alice" }, text: 'used button with value {"id":"choice:2","choice":"不发"}' },
+    ]);
+    expect(await fake.push(press(1, "发", BOB))).toEqual({ code: 200, data: {} });
+    expect(presses).toEqual([sent.message, sent.message]);
+
+    const edited = { ...(own!.raw as object), updated: true, body: { content: JSON.stringify(marked) } };
+    expect(await channel.translate({ source: "history", message: edited })).toMatchObject([{ kind: "edit", message: sent.message, text: "Post it?\n[button: 发]\n[button: ✓ 不发 — Alice]" }]);
+  });
+
+  it("says why choices go as a numbered list: a document comment, more buttons or longer labels than a card holds, or a message they would take past 30 KB; and counts the buttons in a message's size", async () => {
+    const { channel, fake } = await connect();
+    expect(channel.buttons!(`${DOC_PLACE}/c1`, "Which?", ["yes", "no"])).toBe("a Feishu document comment has no buttons");
+    const reason = "a Feishu card holds at most 66 buttons, each of at most 100 characters";
+    const tooLarge = "with the buttons, the message would pass Feishu's 30 KB";
+    const most = Array.from({ length: 66 }, (_, index) => `choice ${index + 1}`);
+    expect(channel.buttons!(chat, "Which?", most)).toBe(true);
+    expect(channel.buttons!(chat, "Which?", [...most, "one more"])).toBe(reason);
+    expect(channel.buttons!(chat, "Which?", ["x".repeat(100)])).toBe(true);
+    expect(channel.buttons!(chat, "Which?", ["x".repeat(101)])).toBe(reason);
+    expect(channel.buttons!(chat, "Which?", Array.from({ length: 60 }, (_, index) => `${index}${"字".repeat(90)}`))).toBe(tooLarge);
+
+    await channel.send(chat, "Which?", "send-most", undefined, most);
+    const tagged = (node: unknown): number =>
+      Array.isArray(node) ? node.reduce((sum: number, each) => sum + tagged(each), 0)
+        : node && typeof node === "object" ? Number("tag" in node) + tagged(Object.values(node)) : 0;
+    expect(tagged(JSON.parse(fake.requested("POST", "/im/v1/messages")[0]!.body.content).body)).toBeLessThanOrEqual(200);
+
+    const long = "字".repeat(9_000);
+    expect(channel.checkText!(chat, long)).toBeUndefined();
+    expect(channel.buttons!(chat, long, ["yes", "no"])).toBe(true);
+    expect(channel.buttons!(chat, long, most)).toBe(tooLarge);
+    expect(channel.checkText!(chat, long, undefined, most)).toMatch(/at most 30 KB.*Send it in parts/);
+  });
+});
+
+describe("Feishu channel: document comments", () => {
+  async function connectDocs(options: Parameters<typeof connect>[0] = {}) {
+    const fake = await fakeFeishu();
+    const docs = new FakeDocs(fake);
+    docs.add("docx", DOC, "发布计划");
+    return { docs, ...(await connect({ ...options, fake })) };
+  }
+
+  it("reads the comment by its ID: its passage, what was said before, and the text with the people it names", async () => {
+    const { docs, fake, channel, push } = await connectDocs();
+    for (let i = 0; i < 300; i++) docs.comment(DOC, BOB, `passage ${i}`, [said(`comment ${i}`)]);
+    const { comment, reply: first } = docs.comment(DOC, BOB, "上线日期", [said("a &lt;b&gt; c")]);
+    const asked = docs.reply(DOC, comment, ALICE, [mention("ou_bot"), said(" 麻烦看下，"), mention(BOB)]);
+    docs.reply(DOC, comment, BOB, [said("a later reply, with a notice of its own")]);
+    const event = docs.notice(DOC, comment, asked);
+    const { stored } = await push([event, event], 1);
+    expect(stored.map((each) => each.id)).toEqual([`comment:${comment}:${asked}`]);
+    const place = { address: DOC_PLACE, kind: "document", name: "发布计划" };
+    const thread = `${DOC_PLACE}/${comment}`;
+    expect(await channel.translate(stored[0]!.raw)).toEqual([
+      { kind: "message", past: true, at: expect.any(Number), place, message: `${thread}/${first}`, thread, person: { address: `feishu:@${BOB}`, name: "Bob" }, fromMe: false, mentionsMe: false, text: "a <b> c", raw: expect.anything() },
+      {
+        kind: "message", at: expect.any(Number), place, message: `${thread}/${asked}`, thread, person: { address: `feishu:@${ALICE}`, name: "Alice" }, fromMe: false, mentionsMe: true,
+        text: "@Pots 麻烦看下，@Bob", mentions: ["feishu:@ou_bot", `feishu:@${BOB}`], quote: { text: "上线日期" }, raw: event.event,
+      },
+    ]);
+    expect(fake.requests.filter((request) => request.path.startsWith("/drive/")).map((request) => request.path)).toEqual([`/drive/v1/files/${DOC}/comments/batch_query`, "/drive/v1/metas/batch_query"]);
+  });
+
+  it("takes the time of a comment, which Feishu gives in seconds", async () => {
+    const { docs, one } = await connectDocs();
+    const before = Math.floor(Date.now() / 1000) * 1000;
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [said("hi")]);
+    const after = Date.now();
+    const [happening] = await one(docs.notice(DOC, comment, reply));
+    expect(happening!.at).toBeGreaterThanOrEqual(before);
+    expect(happening!.at).toBeLessThanOrEqual(after);
+    expect(happening!.at % 1000).toBe(0);
+  });
+
+  it("takes a notice with everything in notice_meta, and one with nothing there that does not name the reply", async () => {
+    const { docs, one } = await connectDocs();
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [said("hi")]);
+    const inside = docs.notice(DOC, comment, reply, "all in notice_meta");
+    expect(Object.keys(inside.event)).toEqual(["notice_meta"]);
+    const given = { message: `${DOC_PLACE}/${comment}/${reply}`, person: { address: `feishu:@${ALICE}` }, text: "hi" };
+    expect(await one(inside)).toMatchObject([{ ...given, mentionsMe: false }]);
+    const event = docs.notice(DOC, comment, reply);
+    event.header.event_id = "ev-flat";
+    event.event = { file_token: DOC, file_type: "docx", comment_id: comment, is_mentioned: true, from_open_id: ALICE, notice_type: "add_comment" };
+    expect(await one(event)).toMatchObject([{ ...given, mentionsMe: true }]);
+  });
+
+  it("gives what the person of the notice wrote when the notice does not name the reply and someone replied since", async () => {
+    const { docs, one } = await connectDocs();
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [mention("ou_bot"), said(" when?")]);
+    const event = docs.notice(DOC, comment, reply);
+    delete event.event.reply_id;
+    docs.reply(DOC, comment, BOB, [said("I also want to know")]);
+    expect(await one(event)).toMatchObject([{ message: `${DOC_PLACE}/${comment}/${reply}`, person: { address: `feishu:@${ALICE}` }, text: "@Pots when?", mentionsMe: true }]);
+  });
+
+  it("reads again when Feishu does not show the reply of the notice yet", async () => {
+    const { docs, one } = await connectDocs();
+    const { comment } = docs.comment(DOC, BOB, "", [said("first")]);
+    const asked = docs.reply(DOC, comment, ALICE, [mention("ou_bot"), said(" second")]);
+    docs.readsBeforeNewestShows = 2;
+    expect(await one(docs.notice(DOC, comment, asked))).toMatchObject([{ text: "first", past: true }, { text: "@Pots second" }]);
+  });
+
+  it("still gives a comment it cannot read, with what Feishu says it needs", async () => {
+    const { docs, one } = await connectDocs();
+    docs.scopes = new Set(docs.scopes);
+    docs.scopes.delete("docs:document.comment:read");
+    docs.scopes.delete("drive:drive.metadata:readonly");
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [mention("ou_bot"), said(" hi")]);
+    const [happening] = await one(docs.notice(DOC, comment, reply));
+    expect(happening).toMatchObject({ kind: "message", place: { address: DOC_PLACE }, person: { name: "Alice" }, mentionsMe: true });
+    expect(happening!.text).toMatch(/^\(Pots could not read this comment: Feishu .*One of the following scopes is required: \[docs:document\.comment:read.*\)$/);
+    expect(happening!.place!.name).toBeUndefined();
+  });
+
+  it("answers in the comment's thread with text and people, and keeps the reply as the bot's own", async () => {
+    const { docs, fake, channel, sending } = await connectDocs();
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [said("hi")]);
+    const sent = await channel.send(`${DOC_PLACE}/${comment}/${reply}`, "a < b <feishu:@ou_bob> 我看下", "send-doc1");
+    const [posted] = fake.requested("POST", `/drive/v1/files/${DOC}/comments/${comment}/replies`);
+    expect(posted!.body).toEqual({ content: { elements: [said("a &lt; b "), mention(BOB), said(" 我看下")] } });
+    expect(sending).toEqual([DOC_PLACE]);
+    expect(sent.place).toBe(DOC_PLACE);
+    expect(await channel.translate(sent.raw)).toMatchObject([
+      { kind: "message", fromMe: true, sendId: "send-doc1", message: sent.message, thread: `${DOC_PLACE}/${comment}`, place: { name: "发布计划" }, person: { address: "feishu:@ou_bot" }, text: "a < b @Bob 我看下" },
+    ]);
+  });
+
+  it("refuses what a comment does not take before it is sent, and says what to do with a comment that takes no reply", async () => {
+    const { docs, fake, channel } = await connectDocs();
+    const { comment } = docs.comment(DOC, ALICE, "", [said("on the whole document")], { is_whole: true });
+    const to = `${DOC_PLACE}/${comment}`;
+    expect(channel.checkText!(DOC_PLACE, "hi")).toBe(`${DOC_PLACE} is a document: send to a comment in it, ${DOC_PLACE}/<comment ID>`);
+    expect(channel.checkText!(DOC_PLACE, "hi", { answering: to })).toBeUndefined();
+    expect(channel.checkText!(to, "界".repeat(10_000))).toBeUndefined();
+    expect(channel.checkText!(to, "界".repeat(10_001))).toMatch(/at most 10000 characters, and this one has 10001/);
+    expect(channel.checkText!(to, "<feishu:@ou_bob> ".repeat(51))).toMatch(/at most 100 mentions/);
+    const refused = channel.send(to, "hi", "send-doc2");
+    await expect(refused).rejects.toThrow(NotSent);
+    await expect(refused).rejects.toThrow(`add a new comment to the document with call "POST /open-apis/drive/v1/files/${DOC}/comments?file_type=docx"`);
+    expect(fake.requested("POST", "/drive/v1/files/.*/replies")).toHaveLength(1);
+  });
+
+  it("finds a reply whose outcome was lost, but not one it wrote with another send, does not take a missing one for one that was not sent, and cannot tell for a chat", async () => {
+    const { docs, channel } = await connectDocs();
+    const { comment } = docs.comment(DOC, ALICE, "", [said("done?")]);
+    const to = `${DOC_PLACE}/${comment}`;
+    const since = Date.now();
+    const other = await channel.send(to, "Yes <3", "send-1");
+    const others = new Set([other.message]);
+    docs.insteadOfNextAnswer = () => new Reply(504, { msg: "gateway timeout" });
+    await expect(channel.send(to, "Yes <3", "send-2")).rejects.toThrow(/may have gone through/);
+    const found = await channel.findSent!(to, "send-2", since, "Yes <3", others);
+    expect(found!.place).toBe(DOC_PLACE);
+    expect(found!.message).not.toBe(other.message);
+    expect(await channel.translate(found!.raw)).toMatchObject([{ fromMe: true, sendId: "send-2", text: "Yes <3" }]);
+    await expect(channel.findSent!(to, "send-3", since, "No", others)).rejects.toThrow(Unclear);
+    expect(channel.canFindSent!(to)).toBe(true);
+    expect(channel.canFindSent!(`feishu:#${GROUP}/om_1`)).toBe(false);
+  });
+
+  it("puts Typing on the comment reply while it works even if the chat hint is off", async () => {
+    const { docs, fake, channel } = await connectDocs({ chatTyping: false });
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [said("hi")]);
+    const at = `${DOC_PLACE}/${comment}/${reply}`;
+    expect(channel.working!.on).toBe("message");
+    await channel.working!.show(at);
+    await until(() => docs.reactions(reply).length === 1);
+    await channel.working!.show(at);
+    expect(docs.reactions(reply)).toEqual(["Typing"]);
+    expect(docs.typingSeen).toEqual([reply]);
+    await channel.working!.stop!(at);
+    await until(() => docs.reactions(reply).length === 0);
+
+    await channel.working!.show(`feishu:#${GROUP}/om_7`);
+    await channel.working!.stop!(`feishu:#${GROUP}/om_7`);
+    expect(fake.requested("POST", "/im/v1/messages/om_7/reactions")).toHaveLength(0);
+  });
+
+  it("can show document Typing after a scope is granted, even while chat Typing is paused for quota", async () => {
+    const { docs, fake, channel, envLogs } = await connectDocs();
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [said("hi")]);
+    const at = `${DOC_PLACE}/${comment}/${reply}`;
+    const chat = `feishu:#${GROUP}/om_7`;
+    fake.route("POST", "/im/v1/messages/om_7/reactions", () => new Reply(429, { code: 99991403, msg: "monthly quota used up" }));
+    await channel.working!.show(chat);
+    await until(() => envLogs.some((line) => line.includes("Chat Typing reactions paused")));
+
+    docs.scopes = new Set(["docs:document.comment:read"]);
+    await channel.working!.show(at);
+    await until(() => envLogs.some((line) => line.includes("could not add Typing reaction") && line.includes("docs:document.comment:create")));
+    expect(docs.reactions(reply)).toEqual([]);
+    await channel.working!.stop!(at);
+    docs.scopes.add("docs:document.comment:create");
+    await channel.working!.show(at);
+    await until(() => docs.reactions(reply).includes("Typing"));
+    await channel.working!.stop!(at);
+    await until(() => docs.reactions(reply).length === 0);
+  });
+
+  it("reacts to a reply in a comment", async () => {
+    const { docs, channel } = await connectDocs();
+    const { comment, reply } = docs.comment(DOC, ALICE, "", [said("hi")]);
+    await channel.react(`${DOC_PLACE}/${comment}/${reply}`, "THUMBSUP", false);
+    expect(docs.reactions(reply)).toEqual(["THUMBSUP"]);
+    await channel.react(`${DOC_PLACE}/${comment}/${reply}`, "THUMBSUP", true);
+    expect(docs.reactions(reply)).toEqual([]);
+  });
+
+  it("logs the document as a place and each reply once, and wakes for a mention that Feishu delivers after a later reply", async () => {
+    const { docs, channel, push } = await connectDocs();
+    const sql = await openDatabase(":memory:");
+    cleanup.push(() => sql.close());
+    const log = await Effect.runPromise(MessageLog.pipe(Effect.provide(MessageLog.layer(sql))));
+    const apply = async (event: unknown) => {
+      const [stored] = (await push([event])).stored;
+      await Effect.runPromise(log.addInbox("feishu", stored!.id, stored!.raw));
+      const events = await Effect.runPromise(log.apply("feishu", stored!.id, await channel.translate(stored!.raw)));
+      await Effect.runPromise(log.setWake(events.map((each) => each.id), "judge_no"));
+      return events.map((each) => ({ message: each.message, mentions_me: each.mentions_me, place_kind: each.place_kind }));
+    };
+    const { comment, reply: root } = docs.comment(DOC, BOB, "", [said("one")]);
+    const asked = docs.reply(DOC, comment, ALICE, [mention("ou_bot"), said(" two")]);
+    const later = docs.reply(DOC, comment, BOB, [said("three")]);
+    const thread = `${DOC_PLACE}/${comment}`;
+    expect(await apply(docs.notice(DOC, comment, later))).toEqual([{ message: `${thread}/${later}`, mentions_me: 0, place_kind: "document" }]);
+    expect(await apply(docs.notice(DOC, comment, asked))).toEqual([{ message: `${thread}/${asked}`, mentions_me: 1, place_kind: "document" }]);
+    expect(await Effect.runPromise(log.places("feishu"))).toEqual([DOC_PLACE]);
+    expect(await Effect.runPromise(log.threads(DOC_PLACE))).toEqual([thread]);
+    expect(await sql.all("SELECT message, wake FROM gw_events ORDER BY id")).toEqual([
+      { message: `${thread}/${root}`, wake: "log" },
+      { message: `${thread}/${asked}`, wake: "judge_no" },
+      { message: `${thread}/${later}`, wake: "judge_no" },
+    ]);
+  });
+});
+
+describe("Feishu channel: chat Typing reactions", () => {
+  const at = `feishu:#${GROUP}/om_1`;
+  const path = "/im/v1/messages/om_1/reactions";
+  const saved = (dir: string) => JSON.parse(readFileSync(join(dir, "channels", "feishu.json"), "utf8")) as { typing: Record<string, number>; typingQuotaUntil: number };
+
+  it("adds the hint by default once, and removes it by ID without a lookup", async () => {
+    const { fake, channel, dir } = await connect();
+    fake.route("POST", path, () => ({ reaction_id: "r_typing" }));
+    fake.route("DELETE", `${path}/r_typing`, () => ({}));
+    await channel.working!.show(at);
+    await until(() => fake.requested("POST", path).length === 1 && saved(dir).typing[at] === 0);
+    await channel.working!.show(at);
+    await channel.working!.stop!(at);
+    await until(() => saved(dir).typing[at] === undefined);
+    expect(fake.requested("POST", path).map((request) => request.body)).toEqual([{ reaction_type: { emoji_type: "Typing" } }]);
+    expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(1);
+    expect(fake.requested("GET", path)).toHaveLength(0);
+  });
+
+  it("does not wait for a slow add or leave its reaction behind when a reply wins", async () => {
+    const { fake, channel, dir } = await connect();
+    const post = Promise.withResolvers<{ reaction_id: string }>();
+    fake.route("POST", path, () => post.promise);
+    fake.route("DELETE", `${path}/r_typing`, () => ({}));
+    await channel.working!.show(at);
+    await until(() => fake.requested("POST", path).length === 1);
+    await channel.working!.stop!(at);
+    await channel.send(`feishu:#${GROUP}`, "Here.", "typing-must-not-wait");
+    expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(0);
+    post.resolve({ reaction_id: "r_typing" });
+    await until(() => saved(dir).typing[at] === undefined);
+    expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(1);
+  });
+
+  it("removes a reaction whose add finishes during a graceful stop", async () => {
+    const { fake, channel, dir, stop } = await connect();
+    const post = Promise.withResolvers<{ reaction_id: string }>();
+    fake.route("POST", path, () => post.promise);
+    fake.route("DELETE", `${path}/r_typing`, () => ({}));
+    await channel.working!.show(at);
+    await until(() => fake.requested("POST", path).length === 1);
+    const stopped = stop();
+    post.resolve({ reaction_id: "r_typing" });
+    await stopped;
+    expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(1);
+    expect(saved(dir).typing).toEqual({});
+  });
+
+  it("keeps the hint queued for removal after a temporary Feishu error", async () => {
+    const { fake, channel, dir, envLogs } = await connect();
+    let failures = 0;
+    fake.route("POST", path, () => ({ reaction_id: "r_typing" }));
+    fake.route("DELETE", `${path}/r_typing`, () => ++failures === 1 ? new Reply(400, { code: 231015, msg: "repeated request is processing" }) : ({}));
+    await channel.working!.show(at);
+    await until(() => fake.requested("POST", path).length === 1 && saved(dir).typing[at] === 0);
+    await channel.working!.stop!(at);
+    await until(() => envLogs.some((line) => line.includes("could not remove Typing reaction; will try again")));
+    expect(saved(dir).typing[at]).toBe(0);
+    await vi.waitFor(() => expect(saved(dir).typing[at]).toBeUndefined());
+    expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(2);
+  });
+
+  it("backs off a refused Typing removal to once a day but still cleans it up when allowed", async () => {
+    const { fake, channel, dir } = await connect();
+    const removal = `${path}/r_typing`;
+    let allowed = false;
+    fake.route("POST", path, () => ({ reaction_id: "r_typing" }));
+    fake.route("DELETE", removal, () => allowed ? {} : new Reply(400, { code: 231002, msg: "operator cannot react in this group" }));
+    await channel.working!.show(at);
+    await until(() => fake.requested("POST", path).length === 1 && saved(dir).typing[at] === 0);
+
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const day = 24 * 60 * 60_000;
+    const delays = [1_000, 4_000, 16_000, 64_000, 256_000, 1_024_000, 4_096_000, 16_384_000, 65_536_000, day, day];
+    try {
+      for (const [attempt, delay] of delays.entries()) {
+        timers.mockClear();
+        await channel.working!.stop!(at);
+        await vi.waitFor(() => expect(timers.mock.calls.some(([, ms]) => ms === delay)).toBe(true));
+        expect(fake.requested("DELETE", removal)).toHaveLength(attempt + 1);
+        now += delay;
+      }
+      expect(saved(dir).typing[at]).toBe(0);
+      allowed = true;
+      await channel.working!.stop!(at);
+      await vi.waitFor(() => expect(saved(dir).typing[at]).toBeUndefined());
+      expect(fake.requested("DELETE", removal)).toHaveLength(delays.length + 1);
+    } finally {
+      timers.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("does not keep trying when the app cannot add chat reactions and still sends", async () => {
+    const { fake, channel, envLogs, dir } = await connect();
+    fake.route("POST", "/im/v1/messages/(om_\\w+)/reactions", () => new Reply(400, { code: 99991672, msg: "Access denied" }));
+    await channel.working!.show(at);
+    await until(() => envLogs.some((line) => line.includes("could not add Typing reaction")));
+    await channel.working!.stop!(at);
+    await channel.working!.show(`feishu:#${GROUP}/om_2`);
+    await channel.send(`feishu:#${GROUP}`, "Here.", "no-scope-still-sends");
+    expect(fake.requests.filter((request) => request.path.endsWith("/reactions")).map(({ method, path }) => [method, path])).toEqual([["POST", path]]);
+    expect(saved(dir).typing).toEqual({});
+  });
+
+  it("keeps a hint through an exhausted monthly quota and a restart, then cleans it up", async () => {
+    const { fake, channel, dir, stop } = await connect();
+    fake.route("POST", path, () => ({ reaction_id: "r_typing" }));
+    let quota = true;
+    fake.route("DELETE", `${path}/r_typing`, () => quota ? new Reply(429, { code: 99991403, msg: "monthly quota used up" }) : ({}));
+    await channel.working!.show(at);
+    await until(() => fake.requested("POST", path).length === 1 && saved(dir).typing[at] === 0);
+    await channel.working!.stop!(at);
+    await until(() => saved(dir).typingQuotaUntil > Date.now());
+    const untilReset = saved(dir).typingQuotaUntil;
+    await stop();
+
+    const resumed = await connect({ fake, dir });
+    await resumed.channel.working!.show(`feishu:#${GROUP}/om_2`);
+    await resumed.channel.working!.stop!(at);
+    expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(1);
+    expect(fake.requested("POST", "/im/v1/messages/om_2/reactions")).toHaveLength(0);
+    expect(saved(dir).typing[at]).toBe(0);
+
+    quota = false;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(untilReset + 1_000);
+    try {
+      await resumed.channel.working!.stop!(at);
+      await vi.waitFor(() => expect(saved(dir).typing[at]).toBeUndefined());
+      expect(fake.requested("DELETE", `${path}/r_typing`)).toHaveLength(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("checks for an add with an unknown result after Feishu has had time to apply it", async () => {
+    const { fake, channel, dir, envLogs } = await connect();
+    fake.route("POST", path, () => new Reply(504, { msg: "gateway timeout" }));
+    fake.route("GET", path, () => ({ items: [{ reaction_id: "r_own", operator: { operator_id: fake.appId, operator_type: "app" } }] }));
+    fake.route("DELETE", `${path}/r_own`, () => ({}));
+    await channel.working!.show(at);
+    await until(() => envLogs.some((line) => line.includes("could not add Typing reaction")));
+    const settleAt = saved(dir).typing[at]!;
+    expect(settleAt).toBeGreaterThan(Date.now());
+    await channel.working!.stop!(at);
+    expect(fake.requested("GET", path)).toHaveLength(0);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(settleAt + 1_000);
+    try {
+      await channel.working!.stop!(at);
+      await vi.waitFor(() => expect(saved(dir).typing[at]).toBeUndefined());
+      expect(fake.requested("GET", path)).toHaveLength(1);
+      expect(fake.requested("DELETE", `${path}/r_own`)).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("adds the hint again after a lost request while the work goes on, and leaves no second one", async () => {
+    const { fake, channel, dir } = await connect();
+    const lost = new Reply(504, { msg: "gateway timeout" });
+    let on: string[] = [];
+    fake.route("POST", path, () => {
+      const id = `r_${fake.requested("POST", path).length}`;
+      on.push(id);
+      return id === "r_1" ? lost : { reaction_id: id };
+    });
+    fake.route("GET", path, () => ({ items: on.map((id) => ({ reaction_id: id, operator: { operator_id: fake.appId, operator_type: "app" } })) }));
+    fake.route("DELETE", `${path}/r_1`, () => ((on = on.filter((id) => id !== "r_1")), {}));
+    await channel.working!.show(at);
+    await until(() => saved(dir).typing[at]! > 0 && on.length === 1);
+    await channel.working!.stop!(at);
+    await channel.working!.show(at);
+    expect(fake.requested("POST", path)).toHaveLength(1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    try {
+      await channel.working!.show(at);
+      await vi.waitFor(() => expect(saved(dir).typing[at]).toBe(0));
+      await channel.working!.show(at);
+      expect(on).toEqual(["r_2"]);
+      expect(fake.requested("POST", path)).toHaveLength(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("adds the hint again when Feishu took it away but its answer was lost, and work goes on there", async () => {
+    const { fake, channel, dir, envLogs } = await connect();
+    const lost = new Reply(504, { msg: "gateway timeout" });
+    let on = false;
+    fake.route("POST", path, () => ((on = true), { reaction_id: "r_typing" }));
+    fake.route("DELETE", `${path}/r_typing`, () => ((on = false), fake.requested("DELETE", `${path}/r_typing`).length === 1 ? lost : {}));
+    await channel.working!.show(at);
+    await until(() => saved(dir).typing[at] === 0);
+    await channel.working!.stop!(at);
+    await until(() => envLogs.some((line) => line.includes("could not remove Typing reaction")));
+    await channel.working!.show(at);
+    await vi.waitFor(() => expect(on).toBe(true));
+    expect(saved(dir).typing[at]).toBe(0);
+  });
+
+  it("asks an app that refuses the hint again after a wait that doubles each time, and says so once", async () => {
+    const { fake, channel, dir, envLogs } = await connect();
+    fake.route("POST", path, () => new Reply(400, { code: 230002, msg: "The bot can not be outside the group." }));
+    const start = Date.now();
+    const asked: number[] = [];
+    const clock = vi.spyOn(Date, "now");
+    try {
+      for (let minute = 0; minute < 120; minute++) {
+        clock.mockReturnValue(start + minute * 60_000);
+        const before = fake.requested("POST", path).length;
+        await channel.working!.show(at);
+        await sleep(0);
+        await vi.waitFor(() => expect(saved(dir).typing).toEqual({}));
+        if (fake.requested("POST", path).length > before) asked.push(minute);
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    expect(asked).toEqual([0, 1, 2, 4, 8, 16, 32, 64]);
+    expect(envLogs.filter((line) => line.includes("could not add Typing reaction"))).toHaveLength(1);
+  });
+
+  it("connects without waiting for old hints and looks up only its own reaction after a crash", async () => {
+    const { fake, dir, stop } = await connect();
+    await stop();
+    writeFileSync(join(dir, "channels", "feishu.json"), JSON.stringify({ typing: { [at]: 0 } }));
+    const list = Promise.withResolvers<unknown>();
+    fake.route("GET", path, () => list.promise);
+    fake.route("DELETE", `${path}/r_own`, () => ({}));
+    const resumed = await connect({ fake, dir, chatTyping: false });
+    expect(fake.connected).toBe(true);
+    await until(() => fake.requested("GET", path).length === 1);
+    const [hello] = await resumed.one(received({}));
+    expect(hello!.kind).toBe("message");
+    list.resolve({ items: [
+      { reaction_id: "r_other", operator: { operator_id: "ou_other", operator_type: "user" } },
+      { reaction_id: "r_own", operator: { operator_id: fake.appId, operator_type: "app" } },
+    ] });
+    await until(() => saved(dir).typing[at] === undefined && fake.requested("DELETE", `${path}/r_own`).length === 1);
+    expect(fake.requested("DELETE", `${path}/r_other`)).toHaveLength(0);
+  });
+});
+
 describe("Feishu channel: sending", () => {
   it("gives up on a request Feishu does not answer, and does not send a message again that may have gone through", async () => {
     const fake = await fakeFeishu();
@@ -509,17 +1156,17 @@ describe("Feishu channel: sending", () => {
     fake.route("POST", "/im/v1/messages", never);
     fake.route("GET", "/im/v1/chats", never);
     await expect(channel.send(`feishu:#${GROUP}`, "on it", "send-h")).rejects.toThrow(
-      /^Feishu POST \/im\/v1\/messages: no answer within 1 s; it may have gone through \(a message may have been sent\), so it was not sent again$/,
+      /^Feishu did not answer POST \/im\/v1\/messages within 1 s; it may have gone through \(a message may have been sent\), so it was not sent again$/,
     );
     expect(fake.requested("POST", "/im/v1/messages")).toHaveLength(1);
-    await expect(channel.call!("GET /im/v1/chats", {})).rejects.toThrow(/^Feishu GET \/im\/v1\/chats: no answer within 1 s$/);
+    await expect(channel.call!("GET /im/v1/chats", {})).rejects.toThrow(/^Feishu did not answer GET \/im\/v1\/chats within 1 s$/);
   });
 
   it("says a message may have gone through when Feishu's answer stops halfway", async () => {
     const fake = await fakeFeishu();
     const { channel } = await connect({ fake, requestMs: 300 });
     fake.route("POST", "/im/v1/messages", () => new Stall('{"code":0,"data":{"message_id":"om_'));
-    await expect(channel.send(`feishu:#${GROUP}`, "on it", "send-p")).rejects.toThrow(/no answer within 1 s; it may have gone through/);
+    await expect(channel.send(`feishu:#${GROUP}`, "on it", "send-p")).rejects.toThrow(/did not answer POST \/im\/v1\/messages within 1 s; it may have gone through/);
     expect(fake.requested("POST", "/im/v1/messages")).toHaveLength(1);
   });
 
@@ -527,7 +1174,18 @@ describe("Feishu channel: sending", () => {
     const fake = await fakeFeishu();
     const { channel } = await connect({ fake, requestMs: 300 });
     fake.route("POST", "/im/v1/messages", () => new Reply(429, { code: 230020, msg: "send rate limit" }, { "x-ogw-ratelimit-reset": "5" }));
-    await expect(channel.send(`feishu:#${GROUP}`, "on it", "send-r")).rejects.toThrow(/^Feishu POST \/im\/v1\/messages: no answer within 1 s$/);
+    await expect(channel.send(`feishu:#${GROUP}`, "on it", "send-r")).rejects.toThrow(/^Feishu did not answer POST \/im\/v1\/messages within 1 s$/);
+  });
+
+  it("says that a send surely did not go out when Feishu refused it or was not there, and not after a server error", async () => {
+    const { fake, channel } = await connect();
+    const failure = () => channel.send(`feishu:#${GROUP}`, "on it", "send-1").then(() => undefined, (error: unknown) => error);
+    fake.route("POST", "/im/v1/messages", () => new Reply(400, { code: 230002, msg: "Bot is not in the chat" }));
+    expect(await failure()).toBeInstanceOf(NotSent);
+    fake.route("POST", "/im/v1/messages", () => new Reply(500, { code: 2200, msg: "Internal Error" }));
+    expect(String(await failure())).toMatch(/Internal Error.*; it may have gone through/);
+    await fake.close();
+    await vi.waitFor(async () => expect(await failure()).toBeInstanceOf(NotSent));
   });
 
   it("gives a request that sends a file more time, by the file's size", async () => {
@@ -656,7 +1314,7 @@ describe("Feishu channel: sending", () => {
     await channel.call(`POST /open-apis/im/v1/messages/${answer.data.message_id}/reply`, { msg_type: "interactive", content: buttons, reply_in_thread: true });
     await until(() => events.length === 3);
     const [reply] = await channel.translate(events[2]!.raw);
-    expect(reply).toMatchObject({ kind: "message", fromMe: true, message: `feishu:#${GROUP}/om_reply1`, thread: `feishu:#${GROUP}/${answer.data.message_id}`, text: "**Ship it?**\nYes" });
+    expect(reply).toMatchObject({ kind: "message", fromMe: true, message: `feishu:#${GROUP}/om_reply1`, thread: `feishu:#${GROUP}/${answer.data.message_id}`, text: "**Ship it?**\n[button: Yes]" });
     await expect(channel.call("SEND message", {})).rejects.toThrow(/call takes/);
   });
 
@@ -714,6 +1372,20 @@ describe("Feishu channel: sending", () => {
     expect(String(error)).not.toContain("wrong-secret");
     expect(() => createChannel({ id: "feishu", type: "feishu", secrets: "/x.env", domain: "http://example.com" }, { botDir: "/tmp", botName: "Pots", log: () => {} })).toThrow(/https URL/);
   });
+
+  it("does not blame the app's secret when Feishu is out of order, and says when the network went away during the start", async () => {
+    const fake = await fakeFeishu();
+    fake.route("POST", "/auth/v3/tenant_access_token/internal", () => new Reply(502, {}));
+    await expect(connect({ fake })).rejects.toThrow(/^Feishu tenant_access_token: HTTP 502: Bad Gateway$/);
+
+    const { fetch } = globalThis;
+    const cut = new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) });
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => (String(url).endsWith("/bot/v3/info") ? Promise.reject(cut) : fetch(url, init)));
+    cleanup.push(async () => void vi.restoreAllMocks());
+    const error = await connect().catch((caught: unknown) => caught);
+    expect(String(error)).toBe("Error: Feishu did not answer GET /bot/v3/info: Error: read ECONNRESET");
+    expect(noAnswer(error)).toBe(true);
+  });
 });
 
 describe("Feishu channel: backfill and state", () => {
@@ -741,37 +1413,42 @@ describe("Feishu channel: backfill and state", () => {
     });
   }
 
-  it("does nothing on the first start", async () => {
+  it("reads every page of each place from its start, oldest first, then its threads", async () => {
     const fake = await fakeFeishu();
     history(fake);
-    const { channel, sink, events } = await connect({ fake });
-    await channel.backfill(sink);
-    expect(events).toEqual([]);
-    expect(fake.requested("GET", "/im/v1/messages")).toEqual([]);
-  });
-
-  it("reads every page of each place from its newest logged message on, oldest first, then its threads; a failing place is skipped", async () => {
-    const fake = await fakeFeishu();
-    history(fake);
-    const newest = `feishu:#${GROUP}/om_h1`;
-    const { channel, sink, events, logs } = await connect({
-      fake,
-      lastAlive: TIME + 60_000,
-      places: [`feishu:#${GROUP}`, "feishu:#oc_gone"],
-      newest: { [`feishu:#${GROUP}`]: newest },
-      logged: { [newest]: [{ message_id: "om_h1", create_time: String(TIME + 1000), chat_id: GROUP }] },
-    });
-    await channel.backfill(sink);
+    fake.route("GET", "/im/v1/chats", () => ({ items: [{ chat_id: GROUP, name: "Lab" }, { chat_id: "oc_gone" }], has_more: false }));
+    const { channel, sink, events } = await connect({ fake, places: [`feishu:#${GROUP}`] });
+    const { missed, read, unread } = missedSince(TIME + 1000);
+    await channel.backfill!(sink, missed);
     expect(events.map((event) => event.id)).toEqual(["message:om_h1", "message:om_h2", "message:om_h3", "message:om_t2", "message:om_t3"]);
-    expect(fake.requested("GET", "/im/v1/messages")[0]!.query.get("start_time")).toBe(String(Math.floor((TIME + 1000) / 1000)));
-    expect(fake.requested("GET", "/im/v1/messages")[0]!.query.get("sort_type")).toBe("ByCreateTimeAsc");
-    expect(fake.requested("GET", "/im/v1/messages")[0]!.query.get("card_msg_content_type")).toBe("user_card_content");
-    const threadRequest = fake.requested("GET", "/im/v1/messages").find((request) => request.query.get("container_id_type") === "thread")!;
+    const requests = fake.requested("GET", "/im/v1/messages");
+    expect(requests[0]!.query.get("start_time")).toBe(String(Math.floor((TIME + 1000) / 1000)));
+    expect(requests[0]!.query.get("sort_type")).toBe("ByCreateTimeAsc");
+    expect(requests[0]!.query.get("card_msg_content_type")).toBe("user_card_content");
+    const threadRequest = requests.find((request) => request.query.get("container_id_type") === "thread")!;
     expect(threadRequest.query.get("sort_type")).toBe("ByCreateTimeDesc");
     expect(threadRequest.query.get("start_time")).toBeNull();
-    expect(logs.some((line) => line.startsWith("backfill skipped a place") && line.includes("oc_gone"))).toBe(true);
+    expect(read).toEqual([`feishu:#${GROUP}`, "feishu:#oc_gone"]);
+    expect(unread).toEqual({});
     const [threadReply] = await channel.translate(events[3]!.raw);
     expect(threadReply).toMatchObject({ kind: "message", thread: `feishu:#${GROUP}/om_h2`, text: "from history", person: { name: "Alice" } });
+  });
+
+  it("has not read a place when Feishu failed for it, for one of its threads, or for the rest of the list", async () => {
+    const fake = await fakeFeishu();
+    history(fake);
+    fake.route("GET", "/im/v1/chats", (request) => (request.query.get("page_token") ? new Reply(500, { code: 1, msg: "system busy" }) : { items: [{ chat_id: GROUP }, { chat_id: "oc_busy" }], has_more: true, page_token: "2" }));
+    fake.route("GET", "/im/v1/messages", (request) => {
+      if (request.query.get("container_id_type") === "thread") return new Reply(500, { code: 1, msg: "thread busy" });
+      if (request.query.get("container_id") === "oc_busy") return new Bytes(new TextEncoder().encode('{"code":0,"data":{"items":[{"mess'), "application/json");
+      return { items: [apiMessage({ message_id: "om_r1", create_time: String(TIME + 1000), thread_id: "omt_r" })], has_more: false };
+    });
+    const { channel, sink, events } = await connect({ fake });
+    const { missed, read, unread } = missedSince(TIME);
+    await expect(channel.backfill!(sink, missed)).rejects.toThrow(/system busy/);
+    expect(read).toEqual([]);
+    expect(unread).toEqual({ [`feishu:#${GROUP}`]: expect.stringContaining("thread busy"), "feishu:#oc_busy": expect.stringContaining("not whole JSON") });
+    expect(events.map((event) => event.id)).toEqual(["message:om_r1"]);
   });
 
   it("reads the threads the log knows in a place, at most 20, and none quiet for a week before the downtime", async () => {
@@ -779,43 +1456,39 @@ describe("Feishu channel: backfill and state", () => {
     history(fake);
     const threads = Array.from({ length: 25 }, (_, i) => `feishu:#${GROUP}/om_root${i}`);
     const logged = Object.fromEntries(threads.map((thread, i) => [thread, [{ message_id: `om_root${i}`, thread_id: i === 0 ? "omt_h" : `omt_${i}`, create_time: String(TIME - i * 1000) }]]));
-    const { channel, sink } = await connect({ fake, lastAlive: TIME + 10_000, places: [`feishu:#${GROUP}`], threads: { [`feishu:#${GROUP}`]: threads }, logged });
-    await channel.backfill(sink);
+    const { channel, sink } = await connect({ fake, threads: { [`feishu:#${GROUP}`]: threads }, logged });
+    await channel.backfill!(sink, missedSince(TIME + 10_000).missed);
     const listed = fake.requested("GET", "/im/v1/messages").filter((request) => request.query.get("container_id_type") === "thread").map((request) => request.query.get("container_id"));
     expect(new Set(listed).size).toBe(20);
     expect(listed).toContain("omt_h");
     expect(listed).not.toContain("omt_24");
 
     const quiet = Object.fromEntries(threads.map((thread, i) => [thread, [{ message_id: `om_root${i}`, thread_id: `omt_q${i}`, create_time: String(i < 3 ? TIME : TIME - 8 * 24 * 60 * 60_000) }]]));
-    const again = await connect({ fake, lastAlive: TIME + 10_000, places: [`feishu:#${GROUP}`], threads: { [`feishu:#${GROUP}`]: threads }, logged: quiet });
+    const again = await connect({ fake, threads: { [`feishu:#${GROUP}`]: threads }, logged: quiet });
     const before = fake.requested("GET", "/im/v1/messages").length;
-    await again.channel.backfill(again.sink);
+    await again.channel.backfill!(again.sink, missedSince(TIME + 10_000).missed);
     const read = fake.requested("GET", "/im/v1/messages").slice(before).filter((request) => request.query.get("container_id_type") === "thread").map((request) => request.query.get("container_id"));
     expect(new Set(read)).toEqual(new Set(["omt_q0", "omt_q1", "omt_q2"]));
+  });
+
+  it("reads none of the threads of a group that was quiet for a week before the loss, also when its newest message is older", async () => {
+    const fake = await fakeFeishu();
+    history(fake);
+    const threads = Array.from({ length: 25 }, (_, i) => `feishu:#${GROUP}/om_root${i}`);
+    const logged = Object.fromEntries(threads.map((thread, i) => [thread, [{ message_id: `om_root${i}`, thread_id: `omt_${i}`, create_time: String(TIME - i * 1000) }]]));
+    const { channel, sink } = await connect({ fake, threads: { [`feishu:#${GROUP}`]: threads }, logged });
+    const lostAt = TIME + 8 * 24 * 60 * 60_000;
+    await channel.backfill!(sink, missedSince(undefined, { [`feishu:#${GROUP}`]: TIME + 10_000 }, undefined, lostAt).missed);
+    expect(fake.requested("GET", "/im/v1/messages").map((request) => request.query.get("container_id_type"))).toEqual(["chat"]);
   });
 
   it("stops at once on a quota error", async () => {
     const fake = await fakeFeishu();
     fake.route("GET", "/im/v1/chats", () => ({ items: [{ chat_id: GROUP }, { chat_id: "oc_two" }], has_more: false }));
     fake.route("GET", "/im/v1/messages", () => new Reply(429, { code: 99991403, msg: "monthly limit" }));
-    const { channel, sink, logs } = await connect({ fake, lastAlive: TIME });
-    await channel.backfill(sink);
+    const { channel, sink } = await connect({ fake });
+    await expect(channel.backfill!(sink, missedSince(TIME).missed)).rejects.toThrow(/monthly OpenAPI calls are used up/);
     expect(fake.requested("GET", "/im/v1/messages")).toHaveLength(1);
-    expect(logs.some((line) => line.startsWith("backfill stopped: the monthly API quota is used up"))).toBe(true);
-  });
-
-  it("reads what came while the long connection was down, after it reconnects", async () => {
-    const fake = await fakeFeishu();
-    fake.route("GET", "/im/v1/chats", () => ({ items: [{ chat_id: GROUP, name: "Lab" }], has_more: false }));
-    fake.route("GET", "/im/v1/messages", () => ({ items: [apiMessage({ message_id: "om_missed", create_time: String(Date.now()) })], has_more: false }));
-    const { events, push, logs } = await connect({ fake });
-    await push([received({ message_id: "om_live" })]);
-    fake.drop();
-    await until(() => events.some((event) => event.id === "message:om_missed"), 10_000);
-    expect(logs.some((line) => line.startsWith("long connection reconnected"))).toBe(true);
-    const start = Number(fake.requested("GET", "/im/v1/messages")[0]!.query.get("start_time")) * 1000;
-    expect(Date.now() - start).toBeGreaterThan(55_000);
-    expect(Date.now() - start).toBeLessThan(90_000);
   });
 
   it("gives edits and recalls it finds as edits and deletes, stores what it read in the order it was written, and skips groups the bot left", async () => {
@@ -840,8 +1513,8 @@ describe("Feishu channel: backfill and state", () => {
     cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
     mkdirSync(join(dir, "channels"), { recursive: true });
     writeFileSync(join(dir, "channels", "feishu.json"), JSON.stringify({ chats: { oc_left: { kind: "group" }, [DM]: { kind: "p2p" } } }));
-    const { channel, sink, events } = await connect({ fake, dir, lastAlive: TIME, places: [`feishu:#${GROUP}`, "feishu:#oc_left", `feishu:#${DM}`] });
-    await channel.backfill(sink);
+    const { channel, sink, events } = await connect({ fake, dir, places: [`feishu:#${GROUP}`, "feishu:#oc_left", `feishu:#${DM}`] });
+    await channel.backfill!(sink, missedSince(TIME).missed);
     expect(events.map((event) => event.id)).toEqual(["message:om_r1", "edit:om_e1:" + String(TIME + 4000), "message:om_r2", "recalled:om_d1"]);
     const [edit] = await channel.translate(events[1]!.raw);
     expect(edit).toMatchObject({ kind: "edit", at: TIME + 4000, message: `feishu:#${GROUP}/om_e1`, text: "fixed" });
@@ -852,137 +1525,51 @@ describe("Feishu channel: backfill and state", () => {
     expect(listed).toContain(DM);
   });
 
-  it("keeps where a chat's backfill began until it read the chat to the end, and starts there again after a restart", async () => {
+  it("reads a DM first found while the backfill runs", async () => {
     const fake = await fakeFeishu();
-    history(fake);
-    let down = true;
-    fake.route("GET", "/im/v1/messages", (request) => (down ? new Reply(500, { code: 1, msg: "system busy" }) : { items: [], has_more: false, query: request.query.get("start_time") }));
-    const dir = mkdtempSync(join(tmpdir(), "pots-feishu-"));
-    cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
-    const place = `feishu:#${GROUP}`;
-    const first = await connect({ fake, dir, lastAlive: TIME + 60_000, places: [place], newest: { [place]: `${place}/om_h1` }, logged: { [`${place}/om_h1`]: [{ message_id: "om_h1", create_time: String(TIME + 1000) }] } });
-    await first.channel.backfill(first.sink);
-    expect(first.logs.some((line) => line.startsWith("backfill skipped a place"))).toBe(true);
-    await first.stop();
-    expect(JSON.parse(readFileSync(join(dir, "channels", "feishu.json"), "utf8")).recovering).toEqual({ [GROUP]: TIME + 1000 });
-
-    down = false;
-    const before = fake.requested("GET", "/im/v1/messages").length;
-    const second = await connect({ fake, dir, lastAlive: TIME + 90_000, places: [place], newest: { [place]: `${place}/om_h3` }, logged: { [`${place}/om_h3`]: [{ message_id: "om_h3", create_time: String(TIME + 3000) }] } });
-    await second.channel.backfill(second.sink);
-    expect(fake.requested("GET", "/im/v1/messages")[before]!.query.get("start_time")).toBe(String(Math.floor((TIME + 1000) / 1000)));
-    await second.stop();
-    expect(JSON.parse(readFileSync(join(dir, "channels", "feishu.json"), "utf8")).recovering).toEqual({});
-
-    fake.route("GET", "/im/v1/messages", () => new Bytes(new TextEncoder().encode('{"code":0,"data":{"items":[{"mess'), "application/json"));
-    const third = await connect({ fake, dir, lastAlive: TIME + 90_000, places: [place], newest: { [place]: `${place}/om_h3` }, logged: { [`${place}/om_h3`]: [{ message_id: "om_h3", create_time: String(TIME + 3000) }] } });
-    await third.channel.backfill(third.sink);
-    expect(third.logs.some((line) => line.startsWith("backfill skipped a place") && line.includes("not whole JSON"))).toBe(true);
-    fake.route("GET", "/im/v1/chats", () => new Reply(500, { code: 1, msg: "system busy" }));
-    await expect(third.channel.backfill(third.sink)).rejects.toThrow(/system busy/);
-    await third.stop();
-    expect(JSON.parse(readFileSync(join(dir, "channels", "feishu.json"), "utf8")).recovering).toEqual({ [GROUP]: TIME + 3000 });
-  });
-
-  it("keeps where each place's backfill starts before it connects, so a crash before the backfill loses nothing", async () => {
-    const fake = await fakeFeishu();
-    history(fake);
-    const dir = mkdtempSync(join(tmpdir(), "pots-feishu-"));
-    cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
-    const place = `feishu:#${GROUP}`;
-    const dm = `feishu:#${DM}`;
-    const first = await connect({ fake, dir, lastAlive: TIME + 60_000, places: [place, dm], newest: { [place]: `${place}/om_h1` }, logged: { [`${place}/om_h1`]: [{ message_id: "om_h1", create_time: String(TIME + 1000) }] } });
-    const file = join(dir, "channels", "feishu.json");
-    const left = existsSync(file) ? readFileSync(file, "utf8") : undefined;
-    await first.stop();
-    if (left === undefined) rmSync(file, { force: true });
-    else writeFileSync(file, left);
-
-    const second = await connect({ fake, dir, lastAlive: TIME + 900_000, places: [place, dm], newest: { [place]: `${place}/om_h3` }, logged: { [`${place}/om_h3`]: [{ message_id: "om_h3", create_time: String(TIME + 3000) }] } });
-    await second.channel.backfill(second.sink);
-    const starts = Object.fromEntries(
-      fake
-        .requested("GET", "/im/v1/messages")
-        .filter((request) => request.query.get("container_id_type") === "chat")
-        .map((request) => [request.query.get("container_id"), request.query.get("start_time")]),
-    );
-    expect(starts).toEqual({ [GROUP]: String(Math.floor((TIME + 1000) / 1000)), [DM]: String(Math.floor((TIME + 60_000) / 1000)) });
-    await second.stop();
-    const kept = JSON.parse(readFileSync(file, "utf8"));
-    expect(kept.recovering).toEqual({ [DM]: TIME + 60_000 });
-    expect(kept.fallback).toBeUndefined();
-  });
-
-  it("reads a chat found after a reconnect from the fallback, while the backfill at start has not found every chat", async () => {
-    const fake = await fakeFeishu();
-    let listed = false;
-    fake.route("GET", "/im/v1/chats", () => (listed ? { items: [{ chat_id: GROUP, name: "Lab" }], has_more: false } : new Reply(500, { code: 1, msg: "system busy" })));
-    fake.route("GET", "/im/v1/messages", () => ({ items: [], has_more: false }));
-    const { channel, sink, push } = await connect({ fake, lastAlive: TIME });
-    await expect(channel.backfill(sink)).rejects.toThrow(/system busy/);
-    listed = true;
-    await push([received({ message_id: "om_live", create_time: String(Date.now()) })]);
-    fake.drop();
-    await until(() => fake.requested("GET", "/im/v1/messages").length > 0, 10_000);
-    expect(fake.requested("GET", "/im/v1/messages")[0]!.query.get("start_time")).toBe(String(Math.floor(TIME / 1000)));
-  });
-
-  it("gives a chat whose backfill ended empty a start of its own, so a later downtime is read in it", async () => {
-    const fake = await fakeFeishu();
-    fake.route("GET", "/im/v1/chats", () => ({ items: [], has_more: false }));
-    fake.route("GET", "/im/v1/messages", () => ({ items: [], has_more: false }));
-    const dir = mkdtempSync(join(tmpdir(), "pots-feishu-"));
-    cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
-    mkdirSync(join(dir, "channels"), { recursive: true });
-    const file = join(dir, "channels", "feishu.json");
-    writeFileSync(file, JSON.stringify({ chats: { [DM]: { kind: "p2p" } }, recovering: {}, fallback: TIME, ended: [DM] }));
-    const second = await connect({ fake, dir, lastAlive: TIME + 600_000 });
-    const left = readFileSync(file, "utf8");
-    await second.stop();
-    writeFileSync(file, left);
-    const place = `feishu:#${DM}`;
-    const third = await connect({ fake, dir, lastAlive: TIME + 900_000, places: [place], newest: { [place]: `${place}/om_l` }, logged: { [`${place}/om_l`]: [{ message_id: "om_l", create_time: String(TIME + 700_000) }] } });
-    await third.channel.backfill(third.sink);
-    const dm = fake.requested("GET", "/im/v1/messages").find((request) => request.query.get("container_id") === DM);
-    expect(dm?.query.get("start_time")).toBe(String(Math.floor((TIME + 600_000) / 1000)));
-  });
-
-  it("reads a DM first found while the backfill at start runs from the fallback, and keeps that start until it is read", async () => {
-    const fake = await fakeFeishu();
-    const chatList = Promise.withResolvers<void>();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
     fake.route("GET", "/im/v1/chats", async () => {
-      await chatList.promise;
-      return { items: [{ chat_id: GROUP, name: "Lab" }], has_more: false };
+      await held;
+      return { items: [], has_more: false };
     });
     fake.route("GET", "/im/v1/messages", () => ({ items: [], has_more: false }));
-    const { channel, sink, push, dir } = await connect({ fake, lastAlive: TIME });
-    const backfill = channel.backfill(sink);
+    const { channel, sink, push } = await connect({ fake });
+    const { missed, read } = missedSince(TIME);
+    const backfill = channel.backfill!(sink, missed);
     await until(() => fake.requested("GET", "/im/v1/chats").length === 1);
-    await push([received({ message_id: "om_dm", chat_id: DM, chat_type: "p2p", create_time: String(Date.now()) })]);
-    await until(() => JSON.parse(readFileSync(join(dir, "channels", "feishu.json"), "utf8")).recovering[DM] === TIME, 3000);
-    chatList.resolve();
+    await push([received({ message_id: "om_dm", chat_id: DM, chat_type: "p2p" })]);
+    release();
     await backfill;
-    const dm = fake.requested("GET", "/im/v1/messages").find((request) => request.query.get("container_id") === DM);
-    expect(dm?.query.get("start_time")).toBe(String(Math.floor(TIME / 1000)));
+    expect(read).toEqual([`feishu:#${DM}`]);
   });
 
   it("writes nothing once it stopped, so a channel started in its place keeps its state", async () => {
-    const { channel, stop, dir } = await connect({ lastAlive: TIME });
+    const { channel, stop, dir } = await connect();
     await stop();
     const file = join(dir, "channels", "feishu.json");
-    writeFileSync(file, JSON.stringify({ recovering: { [GROUP]: TIME }, fallback: TIME }));
+    writeFileSync(file, JSON.stringify({ people: { [BOB]: { name: "Bob" } } }));
     const kept = readFileSync(file, "utf8");
     await channel.translate({ source: "event", event: received({ message_id: "om_after", mentions: [{ key: "@_user_1", id: { open_id: BOB }, name: "Bobby" }] }) });
     await sleep(1300);
     expect(readFileSync(file, "utf8")).toBe(kept);
   });
 
-  it("does not start when it cannot keep where the backfill starts", async () => {
-    const fake = await fakeFeishu();
+  it.each([
+    ["0.9.11", { recovering: { [GROUP]: TIME } }, {}],
+    ["0.9.12", { recovering: { [GROUP]: TIME }, fallback: TIME - 1000, ended: [DM] }, { since: TIME - 1000 }],
+  ])("gives the starts that a home from %s kept, once, and keeps what it learned", async (_, state, since) => {
     const dir = mkdtempSync(join(tmpdir(), "pots-feishu-"));
     cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(join(dir, "channels"), "not a folder");
-    await expect(connect({ fake, dir, lastAlive: TIME })).rejects.toThrow();
+    const file = join(dir, "channels", "feishu.json");
+    mkdirSync(join(dir, "channels"));
+    writeFileSync(file, JSON.stringify({ people: { [BOB]: { name: "Bob" } }, ...state }));
+    const channel = createChannel({ id: "feishu", type: "feishu", secrets: join(dir, "feishu.env") }, { botDir: dir, botName: "Pots", log: () => {} });
+    const saved = channel.savedStarts!()!;
+    expect(saved).toMatchObject({ starts: { [`feishu:#${GROUP}`]: TIME }, ...since });
+    saved.forget();
+    expect(channel.savedStarts!()).toBeUndefined();
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ people: { [BOB]: { name: "Bob" } } });
   });
 
   it("keeps what it learned in channels/<id>.json, readable only by this user, and uses it after a restart", async () => {
@@ -1007,6 +1594,58 @@ describe("Feishu channel: backfill and state", () => {
   });
 });
 
+describe("Feishu channel: a lost long connection", () => {
+  function fakeClock(): void {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+    cleanup.push(async () => void vi.useRealTimers());
+  }
+
+  const DROPPED: ConnectionChange = { state: "dropped", reason: "the connection closed" };
+  const BACK: ConnectionChange = { state: "back", replayed: false };
+
+  it("says that it lost the connection and is back when the path dies without a close", async () => {
+    fakeClock();
+    const { fake, changes } = await connect();
+    fake.goSilent();
+    await vi.advanceTimersByTimeAsync(150_000);
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([DROPPED, BACK]);
+  });
+
+  it("tries again when the handshake at the start is never answered", async () => {
+    fakeClock();
+    const fake = await fakeFeishu();
+    fake.holdHandshakes = true;
+    const connecting = connect({ fake });
+    await until(() => fake.heldHandshakes.length === 1);
+    fake.holdHandshakes = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect((await connecting).changes).toEqual([]);
+    expect(fake.connected).toBe(true);
+  });
+
+  it("tries again when the handshake of a reconnect is never answered", async () => {
+    fakeClock();
+    const { fake, changes } = await connect();
+    fake.holdHandshakes = true;
+    fake.drop();
+    await until(() => fake.heldHandshakes.length === 1);
+    expect(changes).toEqual([DROPPED]);
+    fake.holdHandshakes = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([DROPPED, BACK]);
+  });
+
+  it("says that it gave up when Feishu refuses the reconnect", async () => {
+    const { fake, changes } = await connect();
+    fake.route("POST", "/callback/ws/endpoint", () => new Reply(200, { code: 1, msg: "busy", data: {} }));
+    fake.drop();
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([DROPPED, { state: "gave up", reason: expect.stringContaining("system busy") }]);
+  });
+});
+
 describe("Feishu channel: addresses", () => {
   it("owns its addresses and finds their place", async () => {
     const channel: ChannelAdapter = await createChannel({ id: "feishu", type: "feishu", secrets: "/x.env", domain: "lark" }, { botDir: "/tmp", botName: "Pots", log: () => {} });
@@ -1014,5 +1653,14 @@ describe("Feishu channel: addresses", () => {
     expect(channel.placeOf(`feishu:#${GROUP}/om_1`)).toBe(`feishu:#${GROUP}`);
     expect(channel.placeOf(`feishu:@${ALICE}`)).toBeUndefined();
     expect(() => channel.placeOf("feishu:#123")).toThrow(/bad feishu address/);
+  });
+
+  it("owns a document's comments and finds the document as their place", async () => {
+    const channel: ChannelAdapter = await createChannel({ id: "feishu", type: "feishu", secrets: "/x.env", domain: "lark" }, { botDir: "/tmp", botName: "Pots", log: () => {} });
+    expect(channel.owns(`${DOC_PLACE}/7600000000000000001/7600000000000000002`)).toBe(true);
+    expect(channel.placeOf(`${DOC_PLACE}/7600000000000000001/7600000000000000002`)).toBe(DOC_PLACE);
+    expect(channel.placeOf(DOC_PLACE)).toBe(DOC_PLACE);
+    expect(channel.placeOf("feishu:doc/sheet/shtcnSheet00000000000000001")).toBe("feishu:doc/sheet/shtcnSheet00000000000000001");
+    expect(() => channel.placeOf("feishu:doc/docx")).toThrow(/bad feishu address/);
   });
 });

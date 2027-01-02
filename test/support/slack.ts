@@ -35,6 +35,10 @@ export class FakeSlack {
   readonly users = new Map<string, Record<string, any>>();
   readonly reactions = new Set<string>();
   connections = 0;
+  closeBeforeHello = 0;
+  /** "Fewer than the requested number of items may be returned": https://docs.slack.dev/reference/methods/conversations.history */
+  historyPage = Number.POSITIVE_INFINITY;
+  port?: number;
   uploadDelay = 0;
   readonly #messages = new Map<string, SlackMessage[]>();
   readonly #routes: { method: string; answer: Answer }[] = [];
@@ -62,7 +66,7 @@ export class FakeSlack {
   }
 
   get origin(): string {
-    return `http://127.0.0.1:${(this.#server.address() as AddressInfo).port}`;
+    return `http://127.0.0.1:${this.port ?? (this.#server.address() as AddressInfo).port}`;
   }
 
   get api(): string {
@@ -107,8 +111,21 @@ export class FakeSlack {
     return { envelope_id, event_id };
   }
 
-  send(type: "slash_commands" | "interactive", payload: Record<string, unknown>): string {
+  send(type: "slash_commands" | "interactive" | "events_api", payload: Record<string, unknown>): string {
     return this.#send(type, { token: VERIFICATION_TOKEN, ...payload }, {});
+  }
+
+  get open(): number {
+    return this.#socketServer.clients.size;
+  }
+
+  /** Slack says so before it closes a connection, so that the app opens another: https://docs.slack.dev/apis/events-api/using-socket-mode#disconnect */
+  recycle(reason: string): void {
+    this.#socket!.send(JSON.stringify({ type: "disconnect", reason, debug_info: { host: "applink-test" } }));
+  }
+
+  cut(): void {
+    for (const client of this.#socketServer.clients) client.terminate();
   }
 
   acked(envelopeId: string): boolean {
@@ -130,6 +147,10 @@ export class FakeSlack {
   }
 
   #connected(socket: WebSocket): void {
+    if (this.closeBeforeHello > 0) {
+      this.closeBeforeHello--;
+      return socket.terminate();
+    }
     this.#socket = socket;
     this.connections++;
     socket.send(
@@ -165,6 +186,12 @@ export class FakeSlack {
     }
     const upload = /^\/upload\/(\w+)$/.exec(url.pathname);
     if (request.method === "POST" && upload) {
+      const failure = this.#failures.get("upload");
+      if (failure && failure.left > 0 && typeof failure.status === "number") {
+        failure.left--;
+        response.writeHead(failure.status).end();
+        return;
+      }
       const form = await new Response(body, { headers: { "content-type": request.headers["content-type"] ?? "" } }).formData().catch(() => undefined);
       const value = form ? [...form.values()][0] : undefined;
       if (this.uploadDelay) await new Promise((resolve) => setTimeout(resolve, this.uploadDelay));
@@ -224,7 +251,7 @@ export class FakeSlack {
   #own(method: string, params: Record<string, string>): Record<string, unknown> {
     switch (method) {
       case "apps.connections.open":
-        return { ok: true, url: `ws://127.0.0.1:${(this.#server.address() as AddressInfo).port}/link/?ticket=ticket-${this.connections + 1}` };
+        return { ok: true, url: `${this.origin.replace("http", "ws")}/link/?ticket=ticket-${this.connections + 1}` };
       case "auth.test":
         return { ok: true, url: "https://lab.slack.com/", team: "Lab", user: BOT.user, team_id: BOT.team_id, user_id: BOT.user_id, bot_id: BOT.bot_id, is_enterprise_install: false };
       case "users.info": {
@@ -256,7 +283,7 @@ export class FakeSlack {
           .filter((message) => inRange(message.ts, params))
           .reverse()
           .map((message) => this.#shown(params.channel!, message, params));
-        return { ok: true, ...page(shown, params, "messages"), pin_count: 0 };
+        return { ok: true, ...page(shown, { ...params, limit: String(Math.min(Number(params.limit || 100), this.historyPage)) }, "messages"), pin_count: 0 };
       }
       case "conversations.replies": {
         const list = this.#messages.get(params.channel ?? "") ?? [];
@@ -283,6 +310,7 @@ export class FakeSlack {
           bot_profile: { id: BOT.bot_id, app_id: BOT.app_id, user_id: BOT.user_id, name: BOT.user, deleted: false, team_id: BOT.team_id },
           ...(params.thread_ts ? { thread_ts: params.thread_ts, parent_user_id: this.#messages.get(channel)?.find((root) => root.ts === params.thread_ts)?.user } : {}),
           ...(params.metadata ? { metadata: JSON.parse(params.metadata) } : {}),
+          ...(params.blocks ? { blocks: JSON.parse(params.blocks) } : {}),
         });
         return { ok: true, channel, ts, message };
       }
@@ -290,6 +318,7 @@ export class FakeSlack {
         const message = this.#messages.get(params.channel ?? "")?.find((candidate) => candidate.ts === params.ts);
         if (!message) return { ok: false, error: "message_not_found" };
         message.text = params.markdown_text ?? params.text ?? message.text;
+        if (params.blocks) message.blocks = JSON.parse(params.blocks);
         message.edited = { user: BOT.user_id, ts: `${Math.floor(Date.now() / 1000)}.000000` };
         return { ok: true, channel: params.channel, ts: params.ts, text: message.text, message };
       }

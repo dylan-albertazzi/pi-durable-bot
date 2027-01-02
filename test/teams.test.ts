@@ -1,15 +1,19 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer, request } from "node:http";
-import type { AddressInfo } from "node:net";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { NegotiateError } from "@microsoft/teams.apps";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createChannel, TeamsChannel, type TeamsEndpoints } from "../src/channels/teams/index.ts";
 import type { SocketHandlers } from "../src/channels/teams/sdk.ts";
-import type { ChannelHttp, ChannelRequest, ChannelResponse, ChannelSink, Happening } from "../src/core/channel.ts";
+import { type ChannelHttp, type ChannelRequest, type ChannelResponse, type ChannelSink, type ConnectionChange, type Happening, MAY_HAVE_BEEN_SENT } from "../src/core/channel.ts";
 import { DROPPED, FakeTeams, NO_ANSWER, Reply } from "./support/teams.ts";
 import { trackPresses } from "./support/buttons.ts";
+import { fastClock } from "./support/fast-clock.ts";
+import { WAIT_MS } from "./support/limits.ts";
+import { missedSince } from "./support/missed.ts";
+import { type Unreachable, unreachable } from "./support/unreachable.ts";
 
 const CLIENT_ID = "11111111-2222-3333-4444-555555555555";
 const BOT = { id: `28:${CLIENT_ID}`, name: "Pots" };
@@ -56,8 +60,6 @@ const inDm = (fields: Record<string, unknown> = {}) => activity({ conversation: 
 
 function memorySink(
   options: {
-    lastAlive?: number;
-    newest?: Record<string, string>;
     places?: string[];
     fail?: (id: string) => boolean;
     delay?: Promise<void>;
@@ -68,25 +70,27 @@ function memorySink(
 ) {
   const events: { id: string; raw: any }[] = [];
   const logs: string[] = [];
+  const changes: ConnectionChange[] = [];
   const sink: ChannelSink = {
     receive: async (id, raw) => {
       await options.delay;
       if (options.fail?.(id)) throw new Error("database is locked");
       if (!events.some((event) => event.id === id)) events.push({ id, raw: JSON.parse(JSON.stringify(raw)) });
     },
-    newestMessage: async (place) => options.newest?.[place],
+    store: (id, raw) => sink.receive(id, raw) as Promise<void>,
+    connection: (change) => void changes.push(change),
+    firstStart: true,
     logged: async (message) => options.logged?.(message) ?? [],
     threadOf: async (message) => options.threadOf?.(message),
     sending: async (place) => options.sending?.(place),
     threads: async () => [],
     places: async () => options.places ?? [],
-    lastAlive: () => options.lastAlive,
     form: async () => undefined,
     formOpened: async () => {},
     formOpening: async () => undefined,
     log: (text, data) => logs.push(`${text} ${JSON.stringify(data ?? {})}`),
   };
-  return { sink, events, logs };
+  return { sink, events, logs, changes };
 }
 
 function fakeHttp() {
@@ -146,8 +150,8 @@ function postWithHost(url: string, host: string, body: unknown): Promise<number>
   });
 }
 
-async function until(check: () => boolean, ms = 5000): Promise<void> {
-  for (const end = Date.now() + ms; !check(); await sleep(10)) {
+async function until(check: () => boolean): Promise<void> {
+  for (const end = Date.now() + WAIT_MS; !check(); await sleep(10)) {
     if (Date.now() > end) throw new Error("timed out");
   }
 }
@@ -181,14 +185,14 @@ async function connect(
     { botDir: dir, botName: "Pots", http: web.http, log: () => {} },
     endpoints,
   );
-  const { sink, events, logs } = memorySink(options);
+  const { sink, events, logs, changes } = memorySink(options);
   cleanup.push(async () => {
     await channel.stop();
     await fake.close();
     rmSync(dir, { recursive: true, force: true });
   });
   await channel.start(sink);
-  return { fake, channel, sink, events, logs, sockets, web, dir };
+  return { fake, channel, sink, events, logs, changes, sockets, web, dir };
 }
 
 async function translated(channel: TeamsChannel, events: { raw: unknown }[]): Promise<Happening[]> {
@@ -437,6 +441,20 @@ describe("Teams: what each activity becomes", () => {
     ]);
   });
 
+  it("a read receipt of the bot's DM, and what Pots has no word for, by Teams' name for it", async () => {
+    const { sockets, events, channel } = await connect();
+    await sockets.send(inDm({ type: "event", name: "application/vnd.microsoft.readReceipt", id: "f:r1", text: undefined, value: { lastReadMessageId: "1731800000005" } }));
+    await sockets.send(activity({ type: "event", name: "application/vnd.microsoft.meetingStart", id: "m1", text: undefined, value: { Title: "Weekly", MeetingType: "Scheduled" } }));
+    await sockets.send(activity({ type: "handoff", id: "h1", text: undefined, conversation: undefined }));
+    await sockets.send(inChannel({ type: "conversationUpdate", id: "u9", channelData: { tenant: { id: TENANT }, team: TEAM, eventType: "teamMemberAdded" } }));
+    const [read, meeting, handoff, update] = await translated(channel, events);
+    expect(read).toMatchObject({ kind: "receipt", at: Date.parse(TIME), place: { address: `teams:#${DM}`, kind: "dm" }, message: `teams:#${DM}/1731800000005`, person: { address: "teams:@aad-alice" }, fromMe: false, text: "read" });
+    expect(meeting).toMatchObject({ kind: "other", place: { address: `teams:#${CHAT}` }, person: { address: "teams:@aad-alice" }, text: "event application/vnd.microsoft.meetingStart", raw: { value: { Title: "Weekly" } } });
+    expect(handoff).toMatchObject({ kind: "other", text: "handoff" });
+    expect(handoff!.place).toBeUndefined();
+    expect(update).toMatchObject({ kind: "state", place: { address: `teams:#${CHANNEL}` }, text: "conversationUpdate teamMemberAdded" });
+  });
+
   it("clicks on cards: Action.Execute and Action.Submit, with the card's values", async () => {
     const { sockets, events, channel } = await connect();
     await sockets.send(inChannel({ type: "invoke", name: "adaptiveCard/action", id: "f:1", replyToId: "1731800000005", value: { action: { type: "Action.Execute", verb: "deploy", title: "Production", data: { release: "4.2", note: "line one\nline two" } } } }, "1731800000005"), true);
@@ -471,11 +489,11 @@ describe("Teams: what each activity becomes", () => {
 
     fake.route("GET", "/files/image-1", () => new Uint8Array([1, 2, 3]));
     const chunks: Uint8Array[] = [];
-    for await (const chunk of await channel.fetchFile(dm!.files![1]!, AbortSignal.timeout(5000))) chunks.push(chunk);
+    for await (const chunk of await channel.fetchFile(dm!.files![1]!, AbortSignal.timeout(WAIT_MS))) chunks.push(chunk);
     expect(Buffer.concat(chunks)).toEqual(Buffer.from([1, 2, 3]));
     expect(fake.requested("GET", "/files/image-1")[0]!.auth).toMatch(/^Bearer /);
-    await expect(channel.fetchFile(post!.files![0]!, AbortSignal.timeout(5000))).rejects.toThrow(/SharePoint links; reading them needs Graph file permissions/);
-    await expect(channel.fetchFile({ url: "https://example.com/x" }, AbortSignal.timeout(5000))).rejects.toThrow(/not a Teams file URL/);
+    await expect(channel.fetchFile(post!.files![0]!, AbortSignal.timeout(WAIT_MS))).rejects.toThrow(/SharePoint links; reading them needs Graph file permissions/);
+    await expect(channel.fetchFile({ url: "https://example.com/x" }, AbortSignal.timeout(WAIT_MS))).rejects.toThrow(/not a Teams file URL/);
   });
 
   it("gives the bot token only to the Bot Connector's address that Teams' events gave, never to another Traffic Manager host", async () => {
@@ -491,7 +509,7 @@ describe("Teams: what each activity becomes", () => {
     cleanup.push(async () => {
       vi.restoreAllMocks();
     });
-    const attempt = channel.fetchFile({ url: "https://contoso-bots.trafficmanager.net/v3/attachments/a1/views/original" }, AbortSignal.timeout(5000));
+    const attempt = channel.fetchFile({ url: "https://contoso-bots.trafficmanager.net/v3/attachments/a1/views/original" }, AbortSignal.timeout(WAIT_MS));
     await expect(attempt).rejects.toThrow(/not a Teams file URL/);
     expect(reached.filter((each) => each.auth !== null)).toEqual([]);
   });
@@ -638,13 +656,12 @@ describe("Teams: sending", () => {
     });
   });
 
-  it("refuses a text over the limit, never cuts it, and finds no sent message by its send ID", async () => {
+  it("refuses a text over the limit and never cuts it", async () => {
     const { channel, fake } = await connect();
     const long = "x".repeat(28_001);
     expect(channel.checkText(`teams:#${CHAT}`, long)).toMatch(/about 28000 bytes/);
     await expect(channel.send(`teams:#${CHAT}`, long, "s1")).rejects.toThrow(/about 28000 bytes/);
     expect(fake.requests).toEqual([]);
-    expect(await channel.findSent(`teams:#${CHAT}`, "s1", 0)).toBeUndefined();
   });
 
   it("tries a request again when Teams is busy, and says what Teams answered, never the token", async () => {
@@ -663,9 +680,9 @@ describe("Teams: sending", () => {
     const { channel, fake } = await connect({ endpoints: { timeouts: { request: 200, retry: 2000 } } });
     const posts = () => fake.requested("POST", "/teams/v3/conversations/.*/activities").length;
     for (const [answer, said] of [
-      [NO_ANSWER, /^Error: Teams did not answer: .*; the message may have been sent, so it was not sent again$/],
-      [DROPPED, /^Error: Teams did not answer: .*; the message may have been sent, so it was not sent again$/],
-      [new Reply(503, { error: { code: "ServiceUnavailable", message: "busy" } }), /^Error: Teams answered 503: ServiceUnavailable: busy; the message may have been sent, so it was not sent again$/],
+      [NO_ANSWER, /^Error: Teams did not answer within 1 s; it may have gone through \(a message may have been sent\), so it was not sent again$/],
+      [DROPPED, /^Error: Teams did not answer: .*; it may have gone through \(a message may have been sent\), so it was not sent again$/],
+      [new Reply(503, { error: { code: "ServiceUnavailable", message: "busy" } }), /^Error: Teams answered 503: ServiceUnavailable: busy; it may have gone through \(a message may have been sent\), so it was not sent again$/],
     ] as const) {
       const before = posts();
       fake.route("POST", "/teams/v3/conversations/.*/activities", () => answer);
@@ -679,34 +696,54 @@ describe("Teams: sending", () => {
     expect(tries).toBe(2);
   });
 
+  it("posts a message from call once when Teams may have taken it, says that it may have gone through, and tries other calls again", async () => {
+    const { channel, fake } = await connect({ endpoints: { timeouts: { request: 200, retry: 2000 } } });
+    const posts = () => fake.requested("POST", "/teams/v3/conversations/.*/activities").length;
+    for (const answer of [NO_ANSWER, DROPPED, new Reply(503, { error: { code: "ServiceUnavailable", message: "busy" } })]) {
+      const before = posts();
+      fake.route("POST", "/teams/v3/conversations/.*/activities", () => answer);
+      await expect(channel.call(`POST /v3/conversations/${CHAT}/activities`, { type: "message", text: "hi" })).rejects.toThrow(MAY_HAVE_BEEN_SENT);
+      expect(posts()).toBe(before + 1);
+    }
+    for (const [method, route, params] of [
+      ["POST /v3/conversations", "/teams/v3/conversations", { isGroup: true, channelData: { channel: { id: CHANNEL } }, activity: { type: "message", text: "hi" } }],
+      [`graph:POST /chats/${CHAT}/messages`, "/graph/v1.0/chats/.*/messages", { body: { content: "hi" } }],
+      [`graph:POST /teams/${TEAM.aadGroupId}/channels/${CHANNEL}/messages/1731800000001/replies`, "/graph/v1.0/teams/.*/replies", { body: { content: "hi" } }],
+    ] as const) {
+      fake.route("POST", route, () => new Reply(503, { error: { code: "ServiceUnavailable", message: "busy" } }));
+      await expect(channel.call(method, params)).rejects.toThrow(MAY_HAVE_BEEN_SENT);
+      expect(fake.requested("POST", route)).toHaveLength(1);
+    }
+    let tries = 0;
+    fake.route("POST", "/teams/v3/conversations/.*/activities", () => (++tries < 2 ? new Reply(429, { error: { code: "TooManyRequests", message: "slow down" } }, { "retry-after": "0" }) : { id: "1731800000300" }));
+    expect(await channel.call(`POST /v3/conversations/${CHAT}/activities`, { type: "message", text: "hi" })).toEqual({ id: "1731800000300" });
+    expect(tries).toBe(2);
+    tries = 0;
+    fake.route("PUT", "/teams/v3/conversations/.*/activities/.*", () => (++tries < 2 ? NO_ANSWER : { id: "1731800000005" }));
+    await channel.call(`PUT /v3/conversations/${CHAT}/activities/1731800000005`, { type: "message", text: "hi, changed" });
+    expect(tries).toBe(2);
+  });
+
   it("posts a message again when no connection to Teams was made, until the retry time", async () => {
-    const closed = createServer();
-    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
-    const { port } = closed.address() as AddressInfo;
-    await new Promise((resolve) => closed.close(resolve));
-    const { channel } = await connect({ endpoints: { serviceUrl: `http://127.0.0.1:${port}/teams`, timeouts: { request: 200, retry: 1500 } } });
+    const { url } = await unreachable("it refuses the connection");
+    const { channel } = await connect({ endpoints: { serviceUrl: `${url}/teams`, timeouts: { request: 200, retry: 1500 } } });
     const started = Date.now();
     const error = await channel.send(`teams:#${CHAT}`, "hi", "s1").catch((failure: Error) => failure);
     expect(String(error)).toMatch(/^Error: Teams did not answer: .*; tried for \d+ s, then gave up$/);
     expect(Date.now() - started).toBeGreaterThan(1_000);
   });
 
-  it("posts a message again when the connection failed with no route to Teams, also on every address Node tried", async () => {
-    const { channel, fake } = await connect({ endpoints: { timeouts: { request: 200, retry: 3000 } } });
+  it.each<Unreachable>(["it refuses the connection", "it refuses the connection on every address", "it resets the TLS handshake"])("posts a message again when no connection to Teams was made: %s", async (how) => {
+    const { channel, fake } = await connect({ endpoints: { timeouts: { request: 2000, retry: 3000 } } });
     fake.route("POST", "/teams/v3/conversations/.*/activities", () => ({ id: "1731800000200" }));
-    const connectError = (code: string) => Object.assign(new Error(`connect ${code} 10.0.0.1:443`), { code });
+    const { url, close } = await unreachable(how);
+    cleanup.push(close);
     const realFetch = globalThis.fetch;
-    const failing = vi.spyOn(globalThis, "fetch");
+    const failing = vi.spyOn(globalThis, "fetch").mockImplementationOnce((_input, init) => realFetch(url, init));
     cleanup.push(async () => failing.mockRestore());
-    failing.mockImplementation(realFetch);
-    failing.mockRejectedValueOnce(new TypeError("fetch failed", { cause: connectError("ENETUNREACH") }));
     expect((await channel.send(`teams:#${CHAT}`, "hi", "s1")).message).toBe(`teams:#${CHAT}/1731800000200`);
-    failing.mockRejectedValueOnce(new TypeError("fetch failed", { cause: new AggregateError([connectError("ECONNREFUSED"), connectError("EHOSTUNREACH")]) }));
-    expect((await channel.send(`teams:#${CHAT}`, "hi", "s2")).message).toBe(`teams:#${CHAT}/1731800000200`);
-    expect(fake.requested("POST", "/teams/v3/conversations/.*/activities")).toHaveLength(2);
-    failing.mockRejectedValueOnce(new TypeError("fetch failed", { cause: new AggregateError([connectError("ECONNREFUSED"), Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })]) }));
-    await expect(channel.send(`teams:#${CHAT}`, "hi", "s3")).rejects.toThrow(/may have been sent/);
-    expect(fake.requested("POST", "/teams/v3/conversations/.*/activities")).toHaveLength(2);
+    expect(failing).toHaveBeenCalledTimes(2);
+    expect(fake.requested("POST", "/teams/v3/conversations/.*/activities")).toHaveLength(1);
   });
 
   it("says a message may have been sent when the channel stops while its post is out", async () => {
@@ -715,7 +752,7 @@ describe("Teams: sending", () => {
     const sending = channel.send(`teams:#${CHAT}`, "hi", "s1").catch((failure: Error) => failure);
     await until(() => fake.requested("POST", "/teams/v3/conversations/.*/activities").length === 1);
     await channel.stop();
-    expect(String(await sending)).toBe("Error: channel teams stopped; the message may have been sent");
+    expect(String(await sending)).toBe("Error: channel teams stopped; it may have gone through (a message may have been sent), so it was not sent again");
     expect(String(await channel.send(`teams:#${CHAT}`, "hi", "s2").catch((failure: Error) => failure))).not.toContain("may have been sent");
   });
 
@@ -772,6 +809,71 @@ describe("Teams: sending", () => {
   });
 });
 
+describe("Teams: choices", () => {
+  const ask = "发吗？\n\n- 草稿 A\n- 草稿 B\n\n**周五**前要定";
+  const choices = ["发", "改一下", "不发"];
+  const buttons = choices.map((choice, index) => ({ type: "Action.Execute", title: choice, verb: `once:choice:${index + 1}`, data: { choice } }));
+  const card = (actions: unknown[]) => ({ contentType: "application/vnd.microsoft.card.adaptive", content: { type: "AdaptiveCard", version: "1.5", body: [], actions } });
+
+  it("posts them as buttons on a card under the text, each naming its choice, and logs the whole text", async () => {
+    const { sockets, channel, fake } = await connect();
+    await sockets.send(activity({ id: "1731800000003", from: BOB }));
+    fake.route("POST", "/teams/v3/conversations/([^/]+)/activities", () => ({ id: "1731800000100" }));
+    expect(channel.buttons(`teams:#${CHAT}`, "Which?", choices)).toBe(true);
+    const sent = await channel.send(`teams:#${CHAT}`, `${ask} <teams:@aad-bob>`, "s1", undefined, choices);
+    expect(fake.requested("POST", "/teams/v3/conversations/.*/activities")[0]!.body).toEqual({
+      type: "message",
+      text: `${ask} <at>Bob</at>`,
+      textFormat: "markdown",
+      entities: [{ type: "mention", text: "<at>Bob</at>", mentioned: { id: BOB.id, name: "Bob" } }],
+      attachments: [card(buttons)],
+    });
+    expect(await channel.translate(sent.raw)).toMatchObject([{ kind: "message", fromMe: true, sendId: "s1", text: `${ask} <teams:@aad-bob>` }]);
+  });
+
+  it("says why more than 6, or buttons that would take the message past Teams' size, go as a numbered list, and counts the buttons in that size", async () => {
+    const { channel, fake } = await connect();
+    const seven = ["1", "2", "3", "4", "5", "6", "7"];
+    expect(channel.buttons(`teams:#${CHAT}`, "Which?", seven.slice(0, 6))).toBe(true);
+    expect(channel.buttons(`teams:#${CHAT}`, "Which?", seven)).toBe("Teams shows at most 6 buttons on a card");
+    const near = "x".repeat(27_900);
+    expect(channel.checkText(`teams:#${CHAT}`, near)).toBeUndefined();
+    expect(channel.buttons(`teams:#${CHAT}`, near, choices)).toBe("with the buttons, the message would pass Teams' 28000 bytes");
+    expect(channel.checkText(`teams:#${CHAT}`, near, undefined, choices)).toMatch(/^Teams allows about 28000 bytes in one message; this one has \d+, its buttons included\./);
+    await expect(channel.send(`teams:#${CHAT}`, near, "s1", undefined, choices)).rejects.toThrow(/its buttons included/);
+    expect(fake.requests).toEqual([]);
+  });
+
+  it("wakes on the first press with the choice and who made it, shows it on the card, takes no later press, and keeps the whole text", async () => {
+    const message = `teams:#${CHAT}/1731800000100`;
+    let own: unknown;
+    const { sockets, channel, sink, events, fake } = await connect({ logged: (address) => (address === message && own ? [own] : []) });
+    const presses = trackPresses(sink);
+    const path = `/teams/v3/conversations/${CHAT}/activities/1731800000100`;
+    fake.route("POST", "/teams/v3/conversations/([^/]+)/activities", () => ({ id: "1731800000100" }));
+    fake.route("PUT", path, () => ({ id: "1731800000100" }));
+    const sent = await channel.send(`teams:#${CHAT}`, ask, "s1", undefined, choices);
+    [{ raw: own }] = await channel.translate(sent.raw);
+    const press = (id: string, from: typeof ALICE, index: number) => {
+      const { title: _title, ...action } = buttons[index]!;
+      return activity({ type: "invoke", name: "adaptiveCard/action", id, from, replyToId: "1731800000100", value: { action, trigger: "manual" } });
+    };
+    expect((await sockets.send(press("f:1", ALICE, 1), true)).body.value).toBe("OK");
+    await until(() => events.some((event) => event.id.startsWith("edited:")));
+    expect((await sockets.send(press("f:2", BOB, 0), true)).body.value).toBe("OK");
+    expect(presses).toEqual([message, message]);
+    expect(fake.requested("PUT", path).map((request) => request.body)).toEqual([
+      { type: "message", text: ask, textFormat: "markdown", attachments: [card([{ ...buttons[0], isEnabled: false }, { ...buttons[1], title: "✓ 改一下 — Alice", isEnabled: false }, { ...buttons[2], isEnabled: false }])] },
+    ]);
+    const happenings = await translated(channel, events);
+    expect(happenings.filter((happening) => happening.kind === "interaction")).toMatchObject([
+      { message, person: { name: "Alice" }, text: "clicked card button (verb choice:2)\nchoice: 改一下" },
+      { message, person: { name: "Bob" }, text: "clicked card button (verb choice:1)\nchoice: 发" },
+    ]);
+    expect(happenings.filter((happening) => happening.kind === "edit")).toMatchObject([{ message, fromMe: true, text: ask }]);
+  });
+});
+
 describe("Teams: backfill", () => {
   const state = {
     conversations: {
@@ -795,14 +897,12 @@ describe("Teams: backfill", () => {
     ...fields,
   });
 
-  it("reads each channel and group chat from its newest logged message, oldest first, and no DM", async () => {
+  it("reads each channel and group chat from its start, oldest first, and no DM", async () => {
     const newestChannel = 1731800000000;
     const newestChat = 1731800001000;
     const { channel, fake, events, sink } = await connect({
       state,
-      lastAlive: 1731700000000,
       places: [`teams:#${CHANNEL}`, `teams:#${CHAT}`, `teams:#${DM}`],
-      newest: { [`teams:#${CHANNEL}`]: `teams:#${CHANNEL}/${newestChannel}`, [`teams:#${CHAT}`]: `teams:#${CHAT}/${newestChat}` },
     });
     fake.route("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages", (request) => {
       if (!request.query.has("page")) expect(request.query.get("$expand")).toBe("replies");
@@ -817,7 +917,7 @@ describe("Teams: backfill", () => {
       match[1] === String(newestChannel - 10) ? { value: [graphMessage(newestChannel + 25, { replyToId: String(newestChannel - 10) })] } : { value: [] },
     );
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({ value: [graphMessage(newestChat + 50), graphMessage(newestChat + 40, { messageType: "systemEventMessage" })] }));
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(newestChannel, { [`teams:#${CHAT}`]: newestChat }).missed);
     expect(fake.requested("GET", ".*page=3.*")).toEqual([]);
     const chatQuery = fake.requested("GET", "/graph/v1.0/chats/[^/]+/messages")[0]!.query;
     expect(chatQuery.get("$filter")).toBe(`lastModifiedDateTime gt ${at(newestChat)}`);
@@ -833,13 +933,13 @@ describe("Teams: backfill", () => {
 
   it("reads a new reply under an old root that did not change, and the pages after it", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink } = await connect({ state, lastAlive: since, places: [`teams:#${CHANNEL}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHANNEL}`] });
     fake.route("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages", (request) =>
       request.query.get("page") === "2"
         ? { value: [graphMessage(since - 3000, { replies: [graphMessage(since + 10, { replyToId: String(since - 3000) })] })] }
         : { value: [graphMessage(since - 2000, { replies: [graphMessage(since + 20, { replyToId: String(since - 2000) }), graphMessage(since - 1000, { replyToId: String(since - 2000) })] })], "@odata.nextLink": `${fake.graph}/teams/team-aad-1/channels/x/messages?page=2` },
     );
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     const happenings = await translated(channel, events);
     expect(happenings.map((h) => [h.kind, h.message, h.thread])).toEqual([
       ["message", `teams:#${CHANNEL}/${since - 3000}/${since + 10}`, `teams:#${CHANNEL}/${since - 3000}`],
@@ -849,12 +949,12 @@ describe("Teams: backfill", () => {
 
   it("keeps replies with the same ID and change time in two threads apart", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink } = await connect({ state, lastAlive: since, places: [`teams:#${CHANNEL}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHANNEL}`] });
     const reply = (root: number) => graphMessage(since + 50, { replyToId: String(root), body: { contentType: "html", content: `<p>in ${root}</p>` } });
     fake.route("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages", () => ({
       value: [graphMessage(since - 1000, { replies: [reply(since - 1000)] }), graphMessage(since - 2000, { replies: [reply(since - 2000)] })],
     }));
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     expect(events.map((event) => event.id).sort()).toEqual([
       `history:${CHANNEL}/${since - 2000}/${since + 50}:${at(since + 50)}`,
       `history:${CHANNEL}/${since - 1000}/${since + 50}:${at(since + 50)}`,
@@ -868,10 +968,10 @@ describe("Teams: backfill", () => {
 
   it("gives a message in a chat's thread the same address live and from Graph, which gives it without its thread", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink, sockets } = await connect({ state, lastAlive: since, places: [`teams:#${CHAT}`] });
+    const { channel, fake, events, sink, sockets } = await connect({ state, places: [`teams:#${CHAT}`] });
     await sockets.send(activity({ id: String(since + 50), text: "live", channelData: { tenant: { id: TENANT }, replyChain: { id: String(since + 10) } } }));
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({ value: [graphMessage(since + 50), graphMessage(since + 60, { replyToId: String(since + 10) })] }));
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     expect(events.map((event) => event.id)).toEqual([`message:${CHAT}/${since + 50}`, `history:${CHAT}/${since + 50}:${at(since + 50)}`, `history:${CHAT}/${since + 60}:${at(since + 60)}`]);
     const happenings = await translated(channel, events);
     expect(happenings.map((h) => [h.message, h.thread ?? null])).toEqual([
@@ -883,18 +983,18 @@ describe("Teams: backfill", () => {
 
   it("finds a channel's team through Teams when its events did not give it, and from another channel of the team", async () => {
     const other = "19:design@thread.tacv2";
-    const { channel, fake, events, sink, sockets, dir, logs } = await connect({
+    const { channel, fake, events, sink, sockets, dir } = await connect({
       state: { conversations: { [other]: { type: "channel", team: { id: CHANNEL } }, "19:lone@thread.tacv2": { type: "channel" } }, people: {}, dms: {} },
-      lastAlive: 1731800000000,
       places: [`teams:#${other}`, "teams:#19:lone@thread.tacv2"],
     });
     fake.route("GET", `/teams/v3/teams/${CHANNEL}`, () => ({ id: CHANNEL, name: "Lab", aadGroupId: "team-aad-1" }));
     fake.route("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages", () => ({ value: [graphMessage(1731800000100, { replies: [] })] }));
-    await channel.backfill(sink);
+    const { missed, unread } = missedSince(1731800000000);
+    await channel.backfill(sink, missed);
     expect(events.map((event) => event.id)).toEqual([`history:${other}/1731800000100:${at(1731800000100)}`]);
     expect(fake.requested("GET", "/graph/v1.0/teams/team-aad-1/channels/.*")[0]!.path).toContain(encodeURIComponent(other));
     expect(fake.requested("GET", "/teams/v3/teams/19:lone@thread.tacv2")).toHaveLength(1);
-    expect(logs.some((line) => line.includes("backfill skipped a place") && line.includes("19:lone"))).toBe(true);
+    expect(unread).toEqual({ "teams:#19:lone@thread.tacv2": expect.stringContaining("Teams answered 404") });
     expect(JSON.parse(readFileSync(join(dir, "channels", "teams.json"), "utf8")).conversations[other].team).toEqual({ id: CHANNEL, aadGroupId: "team-aad-1", name: "Lab" });
 
     const third = "19:third@thread.tacv2";
@@ -905,11 +1005,11 @@ describe("Teams: backfill", () => {
 
   it("an edit made while Pots was down is an edit, also of a root from before, and a message made then is a message", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink } = await connect({ state, lastAlive: since, places: [`teams:#${CHANNEL}`, `teams:#${CHAT}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHANNEL}`, `teams:#${CHAT}`] });
     const edited = { lastModifiedDateTime: at(since + 500), lastEditedDateTime: at(since + 500), body: { contentType: "html", content: "<p>changed</p>" } };
     fake.route("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages", () => ({ value: [graphMessage(since - 5000, { ...edited, replies: [] })] }));
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({ value: [graphMessage(since + 100, { lastModifiedDateTime: at(since + 900), lastEditedDateTime: at(since + 900) }), graphMessage(since - 100, edited)] }));
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     const happenings = await translated(channel, events);
     expect(happenings.map((h) => [h.kind, h.message, h.at, h.text])).toEqual([
       ["message", `teams:#${CHANNEL}/${since - 5000}`, since - 5000, "changed"],
@@ -923,7 +1023,7 @@ describe("Teams: backfill", () => {
 
   it("a reply with a quote that the backfill reads answers the quoted message, as Graph gives the quote either way", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink } = await connect({ state, lastAlive: since, places: [`teams:#${CHAT}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHAT}`] });
     const quote = `<blockquote itemscope="" itemtype="http://schema.skype.com/Reply" itemid="${since + 1}"><strong itemprop="mri">Bob</strong><p itemprop="preview">ship it?</p></blockquote>`;
     const reference = { id: String(since + 1), contentType: "messageReference", contentUrl: null, content: JSON.stringify({ messageId: String(since + 1), messagePreview: "ship it?", messageSender: { user: { id: "aad-bob", displayName: "Bob" } } }) };
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({
@@ -933,7 +1033,7 @@ describe("Teams: backfill", () => {
         graphMessage(since + 1, { from: { application: { id: "app-ci", displayName: "CI" } } }),
       ],
     }));
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     const [asked, quoted, referenced] = await translated(channel, events);
     expect(asked).toMatchObject({ message: `teams:#${CHAT}/${since + 1}`, person: { address: "teams:@app-ci", name: "CI", bot: true } });
     expect(quoted).toMatchObject({ message: `teams:#${CHAT}/${since + 2}`, replyTo: `teams:#${CHAT}/${since + 1}`, text: "yes", person: { bot: false } });
@@ -948,7 +1048,7 @@ describe("Teams: backfill", () => {
       value: [graphMessage(since + 4, { body: { contentType: "html", content: `<div>${quote}<p>and this</p></div><attachment id="${since + 3}"></attachment>` }, attachments: [{ ...reference, id: String(since + 3) }] })],
     }));
     events.length = 0;
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     const [mixed] = await translated(channel, events);
     expect(mixed!.nested!.person).toBeUndefined();
     expect(JSON.stringify(mixed!.nested!.raw)).not.toContain("ship it?");
@@ -959,97 +1059,118 @@ describe("Teams: backfill", () => {
 
   it("reads every page of a long backlog, so the next start does not begin past what was left", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink } = await connect({ state, lastAlive: since, places: [`teams:#${CHAT}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHAT}`] });
     const all = Array.from({ length: 1001 }, (_each, index) => graphMessage(since + 1001 - index));
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", (request) => {
       const page = Number(request.query.get("page") ?? 0);
       const next = (page + 1) * 50 < all.length ? { "@odata.nextLink": `${fake.graph}/chats/${encodeURIComponent(CHAT)}/messages?page=${page + 1}` } : {};
       return { value: all.slice(page * 50, page * 50 + 50), ...next };
     });
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     expect(events).toHaveLength(1001);
     expect(events[0]!.raw.message.id).toBe(String(since + 1));
   });
 
   it("stores nothing of a place whose pages Graph does not give to the end", async () => {
     const since = 1731800000000;
-    const { channel, fake, events, sink, logs } = await connect({ state, lastAlive: since, places: [`teams:#${CHAT}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHAT}`] });
+    const { missed, unread } = missedSince(since);
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", (request) =>
       request.query.get("page") === "1" ? new Reply(403, { error: { code: "Forbidden", message: "no" } }) : { value: [graphMessage(since + 10)], "@odata.nextLink": `${fake.graph}/chats/x/messages?page=1` },
     );
-    await channel.backfill(sink);
+    await channel.backfill(sink, missed);
     expect(events).toEqual([]);
-    expect(logs.some((line) => line.includes("backfill skipped a place"))).toBe(true);
+    expect(unread).toEqual({ [`teams:#${CHAT}`]: expect.stringContaining("403") });
   });
 
-  it("does nothing on the first start, and skips a channel whose team Teams does not give", async () => {
-    const first = await connect({ places: [`teams:#${CHAT}`] });
-    await first.channel.backfill(first.sink);
-    expect(first.fake.requests).toEqual([]);
-    const later = await connect({ lastAlive: 1731700000000, places: ["teams:#19:other@thread.tacv2"] });
-    await later.channel.backfill(later.sink);
-    expect(later.logs.some((line) => line.includes("backfill skipped a place") && line.includes("Teams answered 404"))).toBe(true);
+  it.each([
+    ["0.9.11", { recovering: { [CHAT]: 1731800000000 } }, {}],
+    ["0.9.12", { recovering: { [CHAT]: 1731800000000 }, fallback: 1731700000000, ended: [CHANNEL] }, { since: 1731700000000 }],
+  ])("gives the starts that a home from %s kept, once, and keeps what it learned", async (_, kept, since) => {
+    const dir = mkdtempSync(join(tmpdir(), "pots-teams-"));
+    cleanup.push(async () => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "channels", "teams.json");
+    mkdirSync(join(dir, "channels"));
+    writeFileSync(file, JSON.stringify({ ...state, ...kept }));
+    const channel = new TeamsChannel("teams", { secrets: join(dir, "teams.env"), mode: "socket", playground: false }, { botDir: dir, botName: "Pots", http: fakeHttp().http, log: () => {} });
+    const saved = channel.savedStarts()!;
+    expect(saved).toMatchObject({ starts: { [`teams:#${CHAT}`]: 1731800000000 }, ...since });
+    saved.forget();
+    expect(channel.savedStarts()).toBeUndefined();
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(state);
   });
 
-  it("reads again after the socket reconnects, from a minute before it dropped", async () => {
-    const { fake, sockets, events } = await connect({ state, places: [`teams:#${CHAT}`] });
-    const dropped = Date.now();
-    fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({ value: [graphMessage(dropped + 1000)] }));
-    sockets.sockets[0]!.handlers.onClosed(new Error("connection lost"));
-    await until(() => sockets.sockets.length > 3);
-    await until(() => events.length === 1);
-    const filter = fake.requested("GET", "/graph/v1.0/chats/[^/]+/messages")[0]!.query.get("$filter")!;
-    const since = Date.parse(filter.replace("lastModifiedDateTime gt ", ""));
-    expect(since).toBeGreaterThanOrEqual(dropped - 61_000);
-    expect(since).toBeLessThanOrEqual(dropped - 59_000);
-  });
-
-  it("after regions' sockets drop together, each reads from its own drop, also the one that comes back later", async () => {
+  it("is disconnected from the first region that drops until the last is back", async () => {
     let release!: () => void;
-    const { fake, sockets } = await connect({ state, places: [`teams:#${CHAT}`], before: (made) => (release = made.hold(4)) });
-    fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({ value: [] }));
-    const dropped = Date.now();
+    const { sockets, changes } = await connect({ before: (made) => (release = made.hold(4)) });
     sockets.sockets[0]!.handlers.onClosed(new Error("connection lost"));
-    sockets.sockets[1]!.handlers.onClosed(new Error("connection lost"));
-    await until(() => fake.requested("GET", "/graph/v1.0/chats/[^/]+/messages").length === 1);
-    await sleep(1000);
+    sockets.sockets[1]!.handlers.onClosed(new Error("connection lost too"));
+    await until(() => sockets.sockets.length === 5);
+    await sleep(100);
+    expect(changes).toEqual([{ state: "dropped", reason: "connection lost" }]);
     release();
-    await until(() => fake.requested("GET", "/graph/v1.0/chats/[^/]+/messages").length === 2);
-    const starts = fake.requested("GET", "/graph/v1.0/chats/[^/]+/messages").map((request) => Date.parse(request.query.get("$filter")!.replace("lastModifiedDateTime gt ", "")));
-    for (const since of starts) {
-      expect(since).toBeGreaterThanOrEqual(dropped - 61_000);
-      expect(since).toBeLessThanOrEqual(dropped - 59_500);
-    }
+    await until(() => changes.length === 2);
+    expect(changes[1]).toEqual({ state: "back", replayed: false });
+  });
+
+  it("says that it gave up when Teams refuses a region's reconnect", async () => {
+    let refuse = false;
+    const made = fakeSockets();
+    const { changes } = await connect({
+      endpoints: {
+        socket: (handlers) => {
+          const socket = made.make(handlers);
+          return { ...socket, start: async () => (refuse ? Promise.reject(new NegotiateError("Socket Mode negotiate failed: HTTP 401", undefined, 401)) : socket.start()) };
+        },
+      },
+    });
+    refuse = true;
+    made.sockets[0]!.handlers.onClosed(new Error("connection lost"));
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([{ state: "dropped", reason: "connection lost" }, { state: "gave up", reason: "Socket Mode negotiate failed: HTTP 401" }]);
   });
 
   it("stop ends a backfill that waits for Graph, and its tries, at once", async () => {
-    const { channel, fake, sink, events } = await connect({ state, lastAlive: 1731800000000, places: [`teams:#${CHAT}`] });
+    const timeouts = { retry: 10_000 };
+    const { channel, fake, sink, events } = await connect({ state, places: [`teams:#${CHAT}`], endpoints: { timeouts } });
     fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => new Reply(503, { error: { code: "ServiceUnavailable", message: "busy" } }));
-    const running = channel.backfill(sink);
-    await until(() => fake.requests.length > 0);
-    const stopping = Date.now();
-    await channel.stop();
-    await running;
-    expect(Date.now() - stopping).toBeLessThan(2000);
-    const tried = fake.requests.length;
-    await sleep(1500);
-    expect(fake.requests.length).toBe(tried);
+    const clock = fastClock();
+    try {
+      const running = channel.backfill(sink, missedSince(1731800000000).missed);
+      await clock.until(() => fake.requests.length >= 2, 1, "Graph asked again");
+      await channel.stop();
+      await running;
+      const tried = fake.requests.length;
+      await vi.advanceTimersByTimeAsync(timeouts.retry);
+      expect(fake.requests.length).toBe(tried);
+    } finally {
+      clock.end();
+    }
     expect(events).toEqual([]);
   });
 
   it("a token that does not come is bounded by the request's time, as the request is", async () => {
-    const { channel, fake } = await connect({ endpoints: { token: () => new Promise<string>(() => {}), timeouts: { request: 200, retry: 500 } } });
+    const timeouts = { request: 200, retry: 500 };
+    const { channel, fake } = await connect({ endpoints: { token: () => new Promise<string>(() => {}), timeouts } });
     fake.route("POST", "/teams/v3/conversations/.*/activities", () => ({ id: "1731800000200" }));
-    const started = Date.now();
-    await expect(channel.send(`teams:#${CHAT}`, "hi", "s1")).rejects.toThrow(/Teams did not answer: .*timeout.*gave up/);
-    expect(Date.now() - started).toBeLessThan(3000);
+    const clock = fastClock();
+    try {
+      let failure: string | undefined;
+      void channel.send(`teams:#${CHAT}`, "hi", "s1").catch((error: Error) => void (failure = error.message));
+      await vi.advanceTimersByTimeAsync(timeouts.retry - 1);
+      expect(failure).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(timeouts.request + 1);
+      expect(failure).toMatch(/^Teams did not answer within 1 s; tried for \d+ s, then gave up$/);
+    } finally {
+      clock.end();
+    }
     expect(fake.requests).toEqual([]);
   });
 
   it("reads every page of a thread's replies, as Graph gives them in no order, and the roots after them", async () => {
     const since = 1731800000000;
     const root = since - 9000;
-    const { channel, fake, events, sink } = await connect({ state, lastAlive: since, places: [`teams:#${CHANNEL}`] });
+    const { channel, fake, events, sink } = await connect({ state, places: [`teams:#${CHANNEL}`] });
     const reply = (id: number, fields: Record<string, unknown> = {}) => graphMessage(id, { replyToId: String(root), ...fields });
     const unchanged = (from: number) => Array.from({ length: 50 }, (_each, index) => reply(from + index));
     fake.route("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages", (request) => {
@@ -1066,7 +1187,7 @@ describe("Teams: backfill", () => {
         ? { value: unchanged(root + 200), "@odata.nextLink": `${fake.graph}/teams/team-aad-1/channels/x/messages/${root}/replies?page=3` }
         : { value: [reply(root + 300, { lastModifiedDateTime: at(since + 30), lastEditedDateTime: at(since + 30), body: { contentType: "html", content: "<p>changed</p>" } })] },
     );
-    await channel.backfill(sink);
+    await channel.backfill(sink, missedSince(since).missed);
     expect(fake.requested("GET", `/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages/${root}/replies`).map((request) => request.query.get("page"))).toEqual(["2", "3"]);
     expect(fake.requested("GET", "/graph/v1.0/teams/team-aad-1/channels/[^/]+/messages").map((request) => request.query.get("page"))).toEqual([null, "2", "3"]);
     const happenings = await translated(channel, events);
@@ -1077,73 +1198,13 @@ describe("Teams: backfill", () => {
     ]);
   });
 
-  it("keeps where a backfill that failed began, which live messages do not move, and the next start reads from there", async () => {
-    const before = 1731800000000;
-    const { channel, fake, sink, sockets, events, dir } = await connect({ state, lastAlive: before - 60_000, places: [`teams:#${CHAT}`], newest: { [`teams:#${CHAT}`]: `teams:#${CHAT}/${before}` } });
-    const kept = () => JSON.parse(readFileSync(join(dir, "channels", "teams.json"), "utf8")).recovering;
-    let refuse = true;
-    fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", (request) =>
-      request.query.get("page") === "1"
-        ? refuse
-          ? new Reply(403, { error: { code: "Forbidden", message: "no" } })
-          : { value: [] }
-        : { value: [graphMessage(before + 20), graphMessage(before + 10)], "@odata.nextLink": `${fake.graph}/chats/x/messages?page=1` },
-    );
-    await channel.backfill(sink);
-    expect(events).toEqual([]);
-    expect(kept()).toEqual({ [CHAT]: before });
-
-    await sockets.send(activity({ id: String(before + 100), timestamp: at(before + 100) }));
-    expect(events.map((event) => event.id)).toEqual([`message:${CHAT}/${before + 100}`]);
-    expect(kept()).toEqual({ [CHAT]: before });
-    await channel.stop();
-
-    refuse = false;
-    const again = new TeamsChannel("teams", { secrets: join(dir, "teams.env"), mode: "socket", playground: false }, { botDir: dir, botName: "Pots", http: fakeHttp().http, log: () => {} }, {
-      serviceUrl: fake.serviceUrl,
-      graph: fake.graph,
-      token: fakeToken,
-      socket: fakeSockets().make,
-    });
-    const later = memorySink({ lastAlive: before + 100, places: [`teams:#${CHAT}`], newest: { [`teams:#${CHAT}`]: `teams:#${CHAT}/${before + 100}` } });
-    cleanup.push(() => again.stop());
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    const filters = fake.requested("GET", "/graph/v1.0/chats/[^/]+/messages").flatMap((request) => request.query.get("$filter") ?? []);
-    expect(filters).toEqual([`lastModifiedDateTime gt ${at(before)}`, `lastModifiedDateTime gt ${at(before)}`]);
-    expect(later.events.map((event) => event.raw.message.id)).toEqual([String(before + 10), String(before + 20)]);
-    expect(kept()).toEqual({});
-  });
-
-  it("keeps where each place's backfill starts before it connects, so a crash before the backfill loses nothing", async () => {
-    const before = 1731800000000;
-    const down = before + 60_000;
-    const { channel, fake, sockets, events, dir } = await connect({ state, lastAlive: down, places: [`teams:#${CHAT}`], newest: { [`teams:#${CHAT}`]: `teams:#${CHAT}/${before}` } });
-    fake.route("GET", "/graph/v1.0/chats/[^/]+/messages", () => ({ value: [graphMessage(down + 60_000), graphMessage(down + 30_000)] }));
-    await sockets.send(activity({ id: String(down + 60_000), timestamp: at(down + 60_000) }));
-    expect(events.map((event) => event.id)).toEqual([`message:${CHAT}/${down + 60_000}`]);
-    await channel.stop();
-
-    const again = new TeamsChannel("teams", { secrets: join(dir, "teams.env"), mode: "socket", playground: false }, { botDir: dir, botName: "Pots", http: fakeHttp().http, log: () => {} }, {
-      serviceUrl: fake.serviceUrl,
-      graph: fake.graph,
-      token: fakeToken,
-      socket: fakeSockets().make,
-    });
-    const later = memorySink({ lastAlive: down + 70_000, places: [`teams:#${CHAT}`], newest: { [`teams:#${CHAT}`]: `teams:#${CHAT}/${down + 60_000}` } });
-    cleanup.push(() => again.stop());
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(later.events.map((event) => event.raw.message.id)).toContain(String(down + 30_000));
-  });
-
   it("requests that wait for a token wait for one getting, and what it gives after stop goes nowhere", async () => {
     const gettings: { scope: string; resolve: (token: string) => void; reject: (error: Error) => void }[] = [];
     const token = (scope: string | string[]) =>
       new Promise<string>((resolve, reject) => {
         gettings.push({ scope: String(scope), resolve: () => resolve(fakeToken(scope)), reject });
       });
-    const { channel, fake } = await connect({ endpoints: { token, timeouts: { request: 30, retry: 400 } } });
+    const { channel, fake } = await connect({ endpoints: { token, timeouts: { request: 1_000, retry: 1_500 } } });
     fake.route("POST", "/teams/v3/conversations/.*/activities", () => ({ id: "1731800000200" }));
     fake.route("GET", "/graph/v1.0/me", () => ({}));
     const unobserved: unknown[] = [];
@@ -1155,7 +1216,7 @@ describe("Teams: backfill", () => {
     const already = gettings.length;
     const tries = [channel.send(`teams:#${CHAT}`, "one", "s1"), channel.send(`teams:#${CHAT}`, "two", "s2"), channel.call("graph:GET /me", {})];
     const ended = await Promise.allSettled(tries);
-    expect(ended.map((each) => each.status === "rejected" && /did not answer: .*gave up/.test(String(each.reason)))).toEqual([true, true, true]);
+    expect(ended.map((each) => each.status === "rejected" && /did not answer within 1 s; tried for \d+ s, then gave up$/.test(String(each.reason)))).toEqual([true, true, true]);
     const started = gettings.slice(already);
     expect(started.map((each) => each.scope.includes("graph") ? "graph" : "bot").sort()).toEqual(["bot", "graph"]);
     await channel.stop();
@@ -1188,7 +1249,7 @@ describe("Teams: backfill", () => {
     await expect(channel.fetchFile(file, AbortSignal.abort(new Error("the reader went away")))).rejects.toThrow(/the reader went away/);
     expect(gettings).toBe(already);
     await channel.stop();
-    await expect(channel.fetchFile(file, AbortSignal.timeout(5000))).rejects.toThrow(/stopped/);
+    await expect(channel.fetchFile(file, AbortSignal.timeout(WAIT_MS))).rejects.toThrow(/stopped/);
     await sleep(100);
     expect(gettings).toBe(already);
     expect(unobserved).toEqual([]);
@@ -1209,6 +1270,17 @@ describe("Teams: backfill", () => {
 });
 
 describe("Teams typing", () => {
+  it("is one sign for a chat, whose requests Teams counts together, and one for each thread of a channel", async () => {
+    const { sockets, channel } = await connect();
+    await sockets.send(inChannel({}));
+    await sockets.send(activity({ id: "1731800000003", from: BOB }));
+    const where = channel.working!.where!;
+    expect(where(`teams:#${CHAT}/1731800000003`)).toBe(`teams:#${CHAT}`);
+    expect(where(`teams:#${CHAT}`)).toBe(`teams:#${CHAT}`);
+    expect(where(`teams:#${CHANNEL}/1731800000001`)).toBe(`teams:#${CHANNEL}/1731800000001`);
+    expect(where(`teams:#${CHANNEL}/1731800000001/1731800000009`)).toBe(`teams:#${CHANNEL}/1731800000001/1731800000009`);
+  });
+
   it("posts a typing activity in the thread or chat of the message, every 3 seconds, and only once when Teams refuses", async () => {
     const { sockets, channel, fake } = await connect();
     await sockets.send(inChannel({}));

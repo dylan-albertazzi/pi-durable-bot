@@ -2,8 +2,13 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Console, Effect } from "effect";
+import { Prompt } from "effect/cli";
 import { POTS_HOME } from "../core/home.ts";
-import { openBrowser } from "./ai.ts";
+import { type Download, downloaded } from "../core/download.ts";
+import { confirmWords, openBrowser } from "./ai.ts";
+import { gatewayCall } from "./control.ts";
+import { words } from "./words.ts";
 
 const KEEP_MS = 10 * 60_000;
 
@@ -33,6 +38,25 @@ export function openLink(url: string, home: string = POTS_HOME): string {
   openBrowser(pathToFileURL(file).href);
   return file;
 }
+
+export const onceDownloaded = <A extends { ok: boolean; code?: string }>(askForLink: Effect.Effect<A>) =>
+  Effect.gen(function* () {
+    for (;;) {
+      const answer = yield* askForLink;
+      if (answer.ok || answer.code !== "downloading") return answer;
+      const addresses = yield* gatewayCall("GET", "/setup/address");
+      const download = addresses.ok ? (addresses.result as { download?: Download }).download : undefined;
+      if (download) yield* Console.log(words().tunnelDownloading(downloaded(download)));
+    }
+  });
+
+export const offerLan = (lan: string | undefined, error: string) =>
+  Effect.gen(function* () {
+    if (!lan || process.stdin.isTTY !== true) return undefined;
+    const w = words();
+    yield* Console.log(w.linkFailed(error));
+    return yield* Prompt.run(Prompt.Confirm({ message: w.useLan, initial: false, ...confirmWords(w) }));
+  });
 
 const UPPER_HALF_BLOCK = "\u2580";
 const BLACK = 16;

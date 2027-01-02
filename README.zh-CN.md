@@ -39,9 +39,7 @@
 
 ## 你已经在用的聊天软件
 
-就在你 chat 里，不需要装新的 app，0 上手成本。
-
-Slack、Discord、Telegram、飞书/Lark 和微信都能用，Microsoft Teams 和 WhatsApp 是预览版；下一个是 QQ。它还有一个自己的邮箱地址。[各软件能做什么](#channels)。
+就在你 chat 里，不需要装新的 app，0 上手成本。Slack、Discord、Telegram、飞书/Lark 和微信都能用，Microsoft Teams、WhatsApp 和 iMessage 是预览版；下一个是 QQ。它还有一个自己的邮箱地址，也能参加 Google Meet 会议。[各软件能做什么](#channels)。
 
 <p align="center"><img src="docs/media/chat-apps.webp" width="900" alt="告诉它用哪个软件，它自己去那里装好：Slack、Discord、Telegram、飞书/Lark、微信、Teams（预览）和 WhatsApp（预览）。一个 bot 可以同时在几个软件里，所有软件共用一份记忆。"></p>
 
@@ -62,9 +60,7 @@ Slack、Discord、Telegram、飞书/Lark 和微信都能用，Microsoft Teams �
 
 ## 群聊里的同事
 
-它不是机械的聊天机器人，它能像真实同事一样在群里，会倾听并只在合适的时候发言，聪明，只做该做的事。
-
-设了 [judge](#how-it-decides-to-act) 的话，群里聊得再热闹，也几乎不占你的额度。在 Slack、Discord 和飞书/Lark 上，bot 之间也能互相听到。
+它不是机械的聊天机器人，它能像真实同事一样在群里，会倾听并只在合适的时候发言，聪明，只做该做的事。设了 [judge](#how-it-decides-to-act) 的话，群里聊得再热闹，也几乎不占你的额度。在 Slack、Discord 和飞书/Lark 上，bot 之间也能互相听到。
 
 <p align="center"><img src="docs/media/group-chats.webp" width="900" alt="一个 Slack 频道里有两个人和两个 bot：管开发的 Rex 和管市场的 Ivy。Maya 说手机上注册坏了：Rex 被唤醒，修好并部署。Leo 问午饭吃什么：谁也没被唤醒。Leo 要一篇更新日志的帖子：Ivy 被唤醒，写好草稿，等人点头。旁边写着：一个又小又快的模型读每条消息，只唤醒该管这件事的 bot；我们的一个 bot 一周里收到 58 条消息，有 54 条没有唤醒它。"></p>
 
@@ -93,15 +89,15 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 | **源代码** | 开源，MIT | 闭源 | 闭源 | 闭源 | 闭源 | 闭源 |
 | **在哪运行** | 你的服务器、你的虚拟机、你办公室里的电脑 | SpaceXSI 的云；你允许时也用你的电脑 | OpenAI 的云；可选用你的电脑 | Anthropic 的云；Mac app 能用你允许的 app | Anthropic 的云；可选自托管 runner，服务本身仍在云上 | Meta 的云；Mac app 能用你允许的内容 |
 | **模型** | 任意：订阅登录、40 多家服务商，或本地模型 | SpaceXSI 按任务选，不能自己选 | OpenAI 的 | Claude | Claude | Meta 的 |
-| **在哪跟它说话** | Slack、Discord、Telegram、飞书和 Lark、个人微信、邮件（它自己的地址）、Microsoft Teams 和 WhatsApp（预览）；下一个是 QQ（[聊天软件](#channels)） | 桌面和手机 app、Apple Watch、X；团队 bot 用 Slack 和 Teams | ChatGPT、Slack、邮件；iMessage 和 RCS 消息测试中 | 自己的 app（iOS、Android、Mac）和网页 | Slack | Muse app、WhatsApp、Instagram、Messenger、Facebook |
+| **在哪跟它说话** | Slack、Discord、Telegram、飞书和 Lark、个人微信、邮件（它自己的地址）、Microsoft Teams、WhatsApp、iMessage 和 Google Meet 会议（预览）；下一个是 QQ（[聊天软件](#channels)） | 桌面和手机 app、Apple Watch、X、iMessage、Slack；团队 bot 还有 Teams；部分套餐有会议 | ChatGPT、Slack、邮件；短信测试中 | 自己的 app（iOS、Android、Mac）和网页 | Slack | Muse app、WhatsApp、Instagram、Messenger、Facebook |
 | **你的数据** | 留在你的机器上，在每个 bot 的文件夹里 | 发给 SpaceXSI | 发给 OpenAI | 发给 Anthropic | 发给 Anthropic | 发给 Meta |
 | **定制** | 想做什么都行。改代码、加工具、接你自己的系统 | 厂商允许的范围内 | 厂商允许的范围内 | 厂商允许的范围内 | 厂商允许的范围内 | 厂商允许的范围内 |
 
-<sub>其他产品的情况按各厂商自己的公开页面，2026 年 12 月 14 日核对，之后可能有变化。你的数据：agent 和 judge 都用本地模型时，什么都不会离开你的机器；用云端模型时，请求会发给你选的服务商。Grok Bot 是 SpaceXSI（原 xAI）的产品，dots 是 OpenAI 的，Claude Duet 和 Claude Tag 是 Anthropic 的，Muse 是 Meta 的。pi-durable-bot 与它们都没有关联。</sub>
+<sub>其他产品的情况按各厂商自己的公开页面，2026 年 12 月 14 日核对（Grok Bot：12 月 28 日），之后可能有变化。你的数据：agent 和 judge 都用本地模型时，什么都不会离开你的机器；用云端模型时，请求会发给你选的服务商。Grok Bot 是 SpaceXSI（原 xAI）的产品，dots 是 OpenAI 的，Claude Duet 和 Claude Tag 是 Anthropic 的，Muse 是 Meta 的。pi-durable-bot 与它们都没有关联。</sub>
 
 **任何模型。** 用你已经在付的订阅登录一次，或者用 [pi](https://github.com/earendil-works/pi) 支持的 40 多家服务商里任意一家的 API key，或者指向任何 OpenAI 兼容的接口（vLLM、SGLang、代理），或者用 Ollama、LM Studio、llama.cpp 跑本地模型。bot 用的是 pi 自己的模型层，pi 能用的模型，bot 都能用。agent 和 judge 都用本地模型的话，什么都不会离开你的机器。你不会被绑在一家模型厂商上。
 
-**任何渠道。** 核心只认五个简单的词：channel、place、thread、message、person。平台的细节都留在各平台自己的 adapter 里。Slack、Discord、Telegram、飞书和 Lark、个人微信和邮件现在都能用，Microsoft Teams 和 WhatsApp 是预览版；加一个新平台，就是多写一个 adapter，不用重写。一个 bot 可以在很多渠道里，在哪都是同一个它。[各软件能做什么](docs/channels.md)（英文）。
+**任何渠道。** 核心只认五个简单的词：channel、place、thread、message、person。平台的细节都留在各平台自己的 adapter 里。Slack、Discord、Telegram、飞书和 Lark、个人微信和邮件现在都能用，Microsoft Teams、WhatsApp 和 iMessage 是预览版；加一个新平台，就是多写一个 adapter，不用重写。一个 bot 可以在很多渠道里，在哪都是同一个它。[各软件能做什么](docs/channels.md)（英文）。
 
 **你的业务。** 给它你自己的工具、数据和工作流程。一台机器上可以跑好几个 bot，每个都有自己的名字、人设、职责和记忆。bot 甚至能改自己的定义，或者新建一个 bot。
 
@@ -118,7 +114,7 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 | **记得什么** | 也许记得这个 thread | 横跨所有渠道的一份长期记忆，存在磁盘上 |
 | **怎么干活** | 调用别人接好的工具 | 在自己的电脑上自己写代码、自己跑 |
 | **之后** | 没有之后 | 给自己设提醒，到时候回来 |
-| **崩溃之后** | 从头来，或者发两遍 | 从停下的地方接着做。在 Slack 上绝不会把同一条消息发两次。如果正好在发送的那一刻崩溃：在 Telegram、Teams、微信和 WhatsApp 上可能会重发；在 Discord 上，bot 过了几分钟以上才恢复时可能会重发；在飞书和 Lark 上，过了一小时以上才可能重发；在邮件上，邮件服务器不在“已发送”里留副本时可能会重发（[原因](docs/status.md)，英文） |
+| **崩溃之后** | 从头来，或者发两遍 | 从停下的地方接着做。bot 的消息绝不会发两次。聊天软件说不清消息有没有发出去时，由 bot 决定要不要再说一次（[原因](docs/status.md)，英文） |
 
 ## 它能做什么
 
@@ -148,7 +144,7 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 
 ### 👥 自己的助手
 
-长一点的活不会耽误它说话。用 `task` 工具，bot 会启动**子 agent**（children）：在后台干活的 agent，有 `read`、`write`、`edit`、`bash`、`grep`、`find`、`screen`、`codemode` 和 `task`，没有渠道动作，按 bot 给它写的任务说明干活。bot 先回复对方，把活交给子 agent，然后空出来接下一条消息。
+长一点的活不会耽误它说话。用 `task` 工具，bot 会启动**子 agent**（children）：在后台干活的 agent，有 `read`、`write`、`edit`、`bash`、`grep`、`find`、`screen`、`codemode` 和 `task`，没有渠道动作，按 bot 给它写的任务说明干活。bot 先回复对方，把活交给子 agent，然后空出来接下一条消息。它自己在跑一条很长的命令时，人发来的消息也能送到它那里：10 秒后，命令转到后台继续跑，跑完了 bot 会知道。
 
 它像一个 [pi](https://github.com/earendil-works/pi) 会话那样工作：和 pi 从同样的地方读 `AGENTS.md`、加载 [Agent Skills](https://agentskills.io)，所以你给 pi 的 skill，bot 也能用。截图和照片会像在 pi 里一样，缩到适合模型的大小。
 
@@ -164,7 +160,7 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 
 - **聊天里的按钮和表单。** 在 Slack 和 Discord 上，bot 发平台自带的按钮、菜单和表单；在 Telegram 上是 inline 按钮；在 Teams 上是 Adaptive Cards；在飞书和 Lark 上是带按钮和表单的卡片。
 - **密码页，用来传密钥。** bot 需要你的 API key 时，会发一个一次性链接，打开是 Pots 自己的页面。你在那里输入 key，它会存进 secrets 文件夹里的一个文件，不会进聊天、日志或 trace。
-- **远程桌面页，用于只有你能做的步骤。** 登录、验证码或审批需要你时，bot 会发一个一次性链接。你在手机或电脑上能看到它的整个屏幕，做完这一步，点「完成」；bot 带着你的留言被唤醒，接着做。
+- **远程桌面页，用于只有你能做的步骤。** 登录、验证码或审批需要你时，bot 会发一个一次性链接。整个桌面都由你操作。在手机上，可以从 bot 标出的输入框开始，也可以在预览图上选一个位置。点「完成」就交还给它；bot 带着你的留言被唤醒，接着做。
 - **模型登录页。** 模型登录过期了，或者你想加一个模型或 judge，bot 会发一个一次性链接。
 - **不需要公网地址。** 第一个链接会启动一个 Cloudflare Quick Tunnel，所以家里路由器后面的笔记本也能用这些页面。
 
@@ -174,23 +170,23 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 
 它说会回来，就会回来。定时唤醒（`pots wake`）在它选的时间唤醒它一次。**routine**（`pots routine`）会重复：比如每 30 分钟一次，或者按 cron 表达式、用电脑所在的时区。两者都和其他东西存在同一个数据库里，所以重启后还在。它也可以在自己的机器上加普通的 cron 任务。
 
-详见 [docs/schedule.md](docs/schedule.md)（英文）：`pots routine` 命令、失败的运行，以及 `look`，每个 bot 第一次启动时就有的 routine。
+详见 [docs/schedule.md](docs/schedule.md)（英文）：`pots routine` 命令、失败的运行，以及 `look` 和 `look-whole`，每个 bot 第一次启动时就有的两个 routine。
 
 ### 📓 自己的记忆
 
-每个 bot 只有一段长对话，横跨所有渠道。它的**记忆**是普通的 markdown 文件，一条记忆一个文件，外加一个索引 `MEMORY.md` 指向它们，bot 每开新的一页（见下面的「翻页」）都会先看到这个索引。每个 bot 有自己的记忆，在它文件夹的 `memory/` 里；同一台电脑上的 bot 还共用一份，在 `~/.pots/memory/`，放关于你的事。"记住这个"、"忘掉那个"，跟它说就行；忘掉就是删掉那个文件。
+每个 bot 只有一段长对话，横跨所有渠道。**它的记忆就是消息日志**：它所在的地方的消息，它说过、做过、看过的一切，都在你磁盘上的一个文件里。接着做以前的事之前，或者要说谁想要什么之前，它先去那里读原话。日志旁边，它用普通的 markdown 文件当索引：这里的事怎么做、东西在哪里、谁是谁，放在它文件夹的 `memory/` 里。同一台电脑上的 bot 还共用一个这样的文件夹，`~/.pots/memory/`。“记住这个”、“忘掉那个”，跟它说就行；忘掉就是从这些文件里拿掉，那条消息还在日志里，和它还在你的聊天软件里一样。
 
-上下文快满时，bot 自己决定什么时候**翻页**：给自己写笔记，开一个新的上下文，笔记和记忆都带过去。完整的消息日志留在磁盘上，什么都不会丢。它的 `AGENTS.md`、职责和笔记都是它自己编辑的普通文件。
+上下文快满时，bot 自己决定什么时候**翻页**：开一个新的上下文，带上没办完的事的单子，一件一行，写明在哪里聊的；要做哪件，就去日志里读哪件。完整的消息日志留在磁盘上，什么都不会丢。它的 `AGENTS.md`、职责和这张单子都是它自己编辑的普通文件。
 
-详见 [docs/memory.md](docs/memory.md)（英文）：一个记忆文件里有什么、整理（tidy），以及提取（extraction）。
+详见 [docs/memory.md](docs/memory.md)（英文）：每个文件里有什么、翻页，以及每天的整理（tidy）。
 
 ### 🛟 持久化设计
 
-基于 [pi-durable](https://github.com/earendil-works/pi)，每一步都记进 journal。任务做到一半把进程杀掉，重启后它接着做。每个收到的事件都先写到磁盘，再确认收到。每条发出的消息都带一个 send ID；崩溃后，在平台允许的地方（Slack；Discord、飞书和 Lark 在一段时间内；邮件在服务器把副本留在“已发送”里时；见 [Status](docs/status.md)，英文），bot 会先查这条消息是不是已经发出去了，再决定要不要发。发到同一个地方的消息，按 bot 发出的顺序送达，前一条发好了或发送失败了才发下一条，所以分成几条的回复读起来顺序是对的；发到其他地方的消息不用等。直接发给一个人、而不是发到一个地方的消息，单独排队：在 Telegram 上，发给一个人的消息（`telegram:@123`）和发到他私聊的消息（`telegram:#123`）到达的先后不一定。
+基于 [pi-durable](https://github.com/earendil-works/pi)，每一步都记进 journal。任务做到一半把进程杀掉，重启后它接着做。每个收到的事件都先写到磁盘，再确认收到。bot 发的每条消息都带一个 send ID，最多发出一次：崩溃后不知道消息有没有发出去时，平台允许查的（Slack、邮件），Pots 先查；查不到结果的，由 bot 决定（见 [Status](docs/status.md)，英文）。发到同一个地方的消息，按 bot 发出的顺序送达，前一条发好了或发送失败了才发下一条，所以分成几条的回复读起来顺序是对的；发到其他地方的消息不用等。直接发给一个人、而不是发到一个地方的消息，单独排队：在 Telegram 上，发给一个人的消息（`telegram:@123`）和发到他私聊的消息（`telegram:#123`）到达的先后不一定。
 
 ### 模型没回应的时候
 
-断网了，服务商慢或出故障，或者额度用完了。这次运行只短时间重试：大约 8.5 分钟内试 9 次；额度用完就马上停。停下后，Pots 告诉在等的人为什么停了、什么时候自己接着干、想更快可以做什么，然后用一个极小的请求检查模型：服务商给了恢复时间就到点检查，没给就每 5 分钟一次，最多 6 小时。模型一回应，bot 就从停下的地方接着干。这期间来的消息不会丢。停下的子 agent 标成失败、让出名额，由 bot 决定要不要让它接着做。
+断网了，服务商慢或出故障，或者额度用完了。这次运行只短时间重试：大约 8.5 分钟内试 9 次；额度用完就马上停。停下后，Pots 告诉在等的人为什么停了、什么时候自己接着干、想更快可以做什么，然后用一个极小的请求检查模型：服务商给了恢复时间就到点检查，没给就每 5 分钟一次，最多 6 小时。模型一回应，bot 就从停下的地方接着干。这期间来的消息不会丢。在 `bot.json` 的 `"fallback"` 里写上别的模型，额度用完时 bot 就换下一个接着干，不停下来，之后再换回去。停下的子 agent 标成失败、让出名额，由 bot 决定要不要让它接着做。
 
 详见 [docs/when-the-model-cannot-answer.md](docs/when-the-model-cannot-answer.md)（英文）：运行什么时候停下、停下后为什么还要检查模型、这个检查有多小、大家会看到什么，以及 Pots 替 bot 发的那几句话，也可以换成它的用户的语言。
 
@@ -200,9 +196,11 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 
 一个 bot 可以同时在几个聊天软件里，共用一份记忆。告诉它加入哪个软件，它会自己去那里装好，只在它做不了的事情上找你。
 
-**团队用，最适合 Slack、Discord，以及飞书和 Lark。** 在这些软件里，bot 能读到群里的每条消息，团队里谁都能跟它说话，bot 之间也能互相听到，所以几个 bot 可以在一个群里一起干活。Telegram 也能用在群里，但它的 bot 之间要打开 Telegram 的 Bot-to-Bot Communication Mode 才能互相听到。个人微信是一个人对一个 bot。WhatsApp 是一个商家号码，每个人各自跟它聊。
+**团队用，最适合 Slack、Discord，以及飞书和 Lark。** 在这些软件里，bot 能读到群里的每条消息，团队里谁都能跟它说话，bot 之间也能互相听到，所以几个 bot 可以在一个群里一起干活。Telegram 也能用在群里，但它的 bot 之间要打开 Telegram 的 Bot-to-Bot Communication Mode 才能互相听到。个人微信是一个人对一个 bot。WhatsApp 是一个商家号码，每个人各自跟它聊。iMessage 要经过一家叫 Photon 的公司，你指定的人各自跟它私聊；如果 bot 就在一台 Mac 上，也可以直接用那台 Mac 的“信息”，还能进群。
 
 **邮件。** bot 有自己的邮箱地址，就像新来的同事：可以用 AgentMail 免费的，也可以用你自己域名的。把邮件转给它去办，或者跟别人约时间时抄送它，它会回复所有人。只有你允许的人发来的信，才会叫醒它。
+
+**Google Meet**（预览）。把会议链接发给 bot，它就来参加：它能听到谁说了什么，看到会议画面，能说话、打字、发表情回应，也能共享画面做演示。[Meetings](docs/meetings.md)（英文）。
 
 bot 也能在它那台电脑上跟你聊：在终端里（`pots chat`），或者在浏览器里（`pots chat --browser`，别的设备用 `--link`）。下一个是 QQ。想要别的软件？[提个 issue](https://github.com/Crokily/pi-durable-bot/issues/new)。每个软件就是 [`src/channels/`](src/channels) 里的一个 adapter，核心不变。
 
@@ -227,13 +225,13 @@ curl -fsSL https://pots.sh/install.sh | sh
 irm https://pots.sh/install.ps1 | iex
 ```
 
-没有 Node.js 24 或更新版本时，脚本会装一个 Node.js 24，只给 Pots 用，你自己的 Node.js 不受影响；在 Windows 上，它还会装 Git for Windows。然后它启动 `pots init`，在浏览器里打开设置页；在服务器上，它给出一个带二维码的链接，用手机打开。想先看看脚本：[install.sh](scripts/install.sh)、[install.ps1](scripts/install.ps1)。以后要更新 Pots，再运行一次这行命令就行。
+没有 Node.js 24 或更新版本时，脚本会装一个 Node.js 24，只给 Pots 用，你自己的 Node.js 不受影响；在 Windows 上，它还会装 Git for Windows。然后它启动 `pots init`，在浏览器里打开设置页；在服务器上，它给出一个带二维码的链接，用手机打开。想先看看脚本：[install.sh](scripts/install.sh)、[install.ps1](scripts/install.ps1)。以后要更新 Pots，运行 `pots update`。
 
 有问题、卡住了？来 [Discord](https://discord.gg/xuEDHaRts3) 问，里面也有一个 Pots bot 在答。
 
-已经有 Node.js 24 或更新版本？用 `npm install -g pi-durable-bot`，再运行 `pots init`，效果一样（Windows 上还要有 [Git for Windows](https://git-scm.com/download/win)）。
+已经有 Node.js 24 或更新版本？用 `npm install -g pi-durable-bot`，再运行 `pots init`，效果一样（Windows 上还要有 [Git for Windows](https://git-scm.com/download/win)；如果你的用户文件夹名不全是英文字母，比如 `张三`，请先把 Node.js 更新到同一大版本的最新版）。
 
-`pots init` 先把网关（gateway）作为后台服务启动（之后会自己启动：在 macOS 和 Windows 上是登录电脑时，在 Linux 上是开机时），再在浏览器里打开设置页。在没有桌面的电脑上，比如通过 SSH 连的服务器，它会问你在哪里设置：给手机或别的设备的链接（走这台电脑的公网地址或 Quick Tunnel，带二维码）、局域网里的链接（电脑在局域网里有私有地址时），或者就在这个终端里。`pots init --link` 直接给出链接；`pots init --terminal` 在终端里设置。设置页先请你确认 bot 可以完全控制这台电脑，然后问两件事，用你选的语言（中文、英文或巴西葡萄牙语）：
+`pots init` 先把网关（gateway）作为后台服务启动（之后会自己启动：在 macOS 和 Windows 上是登录电脑时，在 Linux 上是开机时；如果 Linux 不让 Pots 打开这一项，你退出登录后 Pots 就会停，`pots init` 会给出让它一直运行的那条命令），再在浏览器里打开设置页。在没有桌面的电脑上，比如通过 SSH 连的服务器，它会问你在哪里设置：给手机或别的设备的链接（走这台电脑的公网地址或 Quick Tunnel，带二维码）、局域网里的链接（电脑在局域网里有私有地址时），或者就在这个终端里。`pots init --link` 直接给出链接；`pots init --terminal` 在终端里设置。设置页先请你确认 bot 可以完全控制这台电脑，然后问两件事，用你选的语言（中文、英文或巴西葡萄牙语）：
 
 1. **它用什么 AI。** 用你已经付费的订阅登录：ChatGPT、Claude、Google AI Pro 或 Ultra（Gemini，通过 Antigravity）、GitHub Copilot、Grok、Kimi 等。也可以用 API key，或本地模型（Ollama、LM Studio、llama.cpp）。这台电脑上已经登录的 AI 排在最前面。
 2. **它叫什么。**
@@ -252,17 +250,18 @@ irm https://pots.sh/install.ps1 | iex
 | `pots chat` | 在这个终端里跟 bot 聊；`--browser` 在这台电脑的浏览器里打开同一个聊天，`--link` 给出带二维码的链接，在别的设备上打开 |
 | `pots status` | 网关、服务和每个 bot 的状态，以及可用的更新 |
 | `pots service install \| uninstall \| restart \| logs` | 把网关作为后台服务：macOS 上用 launchd，Linux 上用 systemd（服务器上加 `--system`），Windows 上用任务计划程序。`install` 和 `restart` 会等新的网关跑起来，再报告它的版本和正在运行哪些 bot |
+| `pots update [<version> \| next \| stable]` | 把 Pots 更新到 npm 上的最新版，或你指定的版本，并重启它的服务。`next` 换到实验版，`stable` 换回稳定版 |
 | `pots start` | 改为在这个终端里运行网关 |
 | `pots bot new \| list` | 新建 bot、列出 bot |
 | `pots trace` | bot 做了什么：最近几次唤醒，或者某一次唤醒从事件到运行的全过程、它启动的子 agent 的运行、它发出的消息，以及每次模型请求有多少由服务商的 prompt cache 提供 |
 | `pots admin <command>` | Windows：以管理员身份运行命令，不弹 Windows 的提示；`--check` 看能不能用，`--setup` 向 Windows 申请一次 |
 | `pots children [--stop <id> \| --stop-all]` | bot 为较长的活启动的子 agent：每个的 thinking 等级、bot 给它选的模型、正在干活的那些在做什么；也可以停掉它们 |
 
-升级：再运行一次安装命令。如果你是用 npm 装的，运行 `npm install -g pi-durable-bot@latest`，再运行 `pots service restart`。
+升级：运行 `pots update`。它在旧版本旁边装新版本，新版本装完整之前，旧版本一直在。更新中途断了，就再运行一次。如果 `pots` 跑不起来，或者版本太旧、还没有这个命令，就再运行一次安装命令。两个稳定版之间有实验版：每个通过全部测试的改动出一版。`pots update next` 换到实验版，之后 `pots update` 装最新的实验版。`pots update stable` 换回稳定版，稳定版更旧也照样换回。有实验版以前的 Pots 会说 `next` 不是版本号：这时运行一次 `pots update`，后面跟一个实验版的版本号：在浏览器里打开 https://registry.npmjs.org/pi-durable-bot/next ，`version` 就是最新的那个。
 
-Pots 每天向 npm 查一次最新版本，请求里只有包名。查到新版后，`pots status` 会显示。你私聊的第一个 bot 觉得新版对你有用，才会在聊天时顺带提一句。你同意后，它会升级 Pots，重启这台电脑上的所有 bot。你说「先不升」或没回，即使又出了新版，它也不再问。只有你升级之后，才会有下一次提醒，两次至少隔一周。
+Pots 每天向 npm 查一次最新版本，请求里只有包名。查到新版后，`pots status` 会显示。你私聊的第一个 bot 觉得新版对你有用，才会在聊天时顺带提一句。你同意后，它会升级 Pots，重启这台电脑上的所有 bot。你说「先不升」或没回，即使又出了新版，它也不再问。只有你升级之后，才会有下一次提醒，两次至少隔一周；在稳定版和实验版之间换过以后，可以马上再提醒。
 
-卸载：运行 `pots service uninstall`；如果是用 npm 装的，再运行 `npm uninstall -g pi-durable-bot`。bot 会一直留在 `~/.pots/` 里，直到你删掉这个文件夹；安装命令装的 Node.js 也在那里。
+卸载：运行 `pots service uninstall`；如果是用 npm 装的，再运行 `npm uninstall -g pi-durable-bot`。bot 会一直留在 `~/.pots/` 里，直到你删掉这个文件夹；安装命令装的 Node.js 也在那里。这个文件夹之外还会留下：安装命令加的 `PATH`（macOS 和 Linux 上在 shell 的配置文件里）、npm 的缓存，以及 Linux 上的 linger 设置（管理员用 `loginctl disable-linger <用户名>` 关掉）。`~/.pi/` 请留着：它是 pi 自己的文件夹，存着你的模型登录。
 
 <a id="choose-the-models"></a>
 
@@ -281,6 +280,14 @@ bot 的子 agent 负责它较长的活，默认用 bot 自己的模型，除非 
 bot 通过 pi 自带的 MCP 支持使用 [MCP](https://modelcontextprotocol.io) 服务器。它们写在 pi 的文件里：`~/.pi/agent/mcp.json` 对本机所有 bot 和 [pi](https://github.com/earendil-works/pi) 命令行生效，bot 的 `workspace/` 里的 `.pi/mcp.json` 只对这个 bot 生效。
 
 详见 [docs/computer.md](docs/computer.md#mcp-servers)（英文）：`pots mcp` 命令和登录。
+
+<a id="plugins"></a>
+
+## 插件
+
+[pots.sh/plugins](https://pots.sh/plugins) 上有大家给 Pots 做的 app、技能和工具，代码都在作者自己的仓库里。在那里复制一个插件的那段话，发给你的 bot。它会先看代码，觉得有风险就先问你，然后装好。插件放上去之前我们没有检查，请只装你信得过的。
+
+你也给 Pots 做了东西？[把它放上去](docs/plugins.md)。
 
 <a id="how-it-decides-to-act"></a>
 
@@ -321,6 +328,7 @@ flowchart LR
     FS[飞书 / Lark]
     WX[微信]
     WA[WhatsApp]
+    IM[iMessage]
     EM[邮件]
     T[终端]
   end
@@ -342,6 +350,7 @@ flowchart LR
   FS --> I
   WX --> I
   WA --> I
+  IM --> I
   EM --> I
   T --> I
   K --> A
@@ -359,8 +368,8 @@ flowchart LR
 
 | 层 | 作用 |
 |---|---|
-| 渠道 adapter | 每个渠道账号一个。把进来的事件和出去的动作翻译过来，补上漏掉的内容。平台的概念不会离开这一层。 |
-| 网关核心 | 收件箱、消息日志、唤醒器和发件箱。所有平台都一样。 |
+| 渠道 adapter | 每个渠道账号一个。把进来的事件和出去的动作翻译过来，连接断开和恢复时会报告，并把漏掉的内容读回来。平台的概念不会离开这一层。 |
+| 网关核心 | 收件箱、消息日志、唤醒器、发件箱，以及各渠道的连接。所有平台都一样。 |
 | Bot | 身份、人设、职责、笔记、定时器、工作目录，以及一段长对话。 |
 | Agent | [pi-durable](https://github.com/earendil-works/pi)：调用模型，每一步都记进 journal，管理工具。 |
 
@@ -421,3 +430,7 @@ MIT。[`docs/media`](docs/media) 里的演示视频、音乐、天空图片和 l
 在 Windows 上，bot 第一次需要时，Pots 会从 uvnc.eu 下载 [UltraVNC](https://uvnc.com) 1.8.3.2（GPL-3.0）；Pots 本身不带它。
 
 远程桌面页打包了 [noVNC](https://github.com/novnc/noVNC) 1.7.0，在 [`kit/desktop/novnc.js`](kit/desktop/novnc.js) 里，用 MPL 2.0 许可证，里面还有 MIT 许可的 pako；它们的许可证全文在 [`kit/desktop/novnc/`](kit/desktop/novnc)。`node scripts/vendor-novnc.ts` 会从 noVNC 的发布版生成这个文件。
+
+---
+
+想把你的 logo 放在这里？发邮件到 <colin@pots.sh>。

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { type WebSocket, WebSocketServer } from "ws";
 
 // Feishu's long connection sends pbbp2 frames, which are protobuf (https://github.com/larksuite/node-sdk/blob/4f69725bfb011a793ea58cd9f2d0af680f9c8f5e/ws-client/proto-buf/pbbp2.js#L375-L394).
@@ -162,6 +162,9 @@ export class FakeFeishu {
   expire = 7200;
   bot = { open_id: "ou_bot", app_name: "Pots", activate_status: 2 };
   connections = 0;
+  port?: number;
+  holdHandshakes = false;
+  readonly heldHandshakes: Socket[] = [];
   readonly #routes: { method: string; path: RegExp; answer: Answer }[] = [];
   readonly #server: Server;
   readonly #socketServer: WebSocketServer;
@@ -172,7 +175,14 @@ export class FakeFeishu {
 
   private constructor(server: Server) {
     this.#server = server;
-    this.#socketServer = new WebSocketServer({ server, path: "/ws" });
+    this.#socketServer = new WebSocketServer({
+      server,
+      path: "/ws",
+      verifyClient: ({ req }, answer) => {
+        if (this.holdHandshakes) this.heldHandshakes.push(req.socket);
+        else answer(true);
+      },
+    });
     this.#socketServer.on("connection", (socket) => this.#connected(socket));
   }
 
@@ -185,7 +195,11 @@ export class FakeFeishu {
   }
 
   get #origin(): string {
-    return `127.0.0.1:${(this.#server.address() as AddressInfo).port}`;
+    return `127.0.0.1:${this.port ?? (this.#server.address() as AddressInfo).port}`;
+  }
+
+  get open(): number {
+    return this.#socketServer.clients.size;
   }
 
   get url(): string {
@@ -234,7 +248,12 @@ export class FakeFeishu {
     this.#socket = undefined;
   }
 
+  goSilent(): void {
+    this.#socket?.pause();
+  }
+
   async close(): Promise<void> {
+    for (const socket of this.heldHandshakes) socket.destroy();
     for (const client of this.#socketServer.clients) client.terminate();
     this.#socketServer.close();
     this.#server.closeAllConnections();

@@ -13,13 +13,22 @@ const send = Command.make(
   {
     to: Argument.String("address").pipe(Argument.withDescription("A place, thread, message (reply in its thread) or person (DM).")),
     text: Argument.String("text").pipe(Argument.withDescription('The text, or "-" to read it from standard input.')),
-    id: Flag.String("id").pipe(Flag.optional, Flag.withDescription("A send ID. A message with the same ID is sent once; on some channels, a crash at the moment of the send can post it twice.")),
+    id: Flag.String("id").pipe(Flag.optional, Flag.withDescription("A send ID. A message with the same ID is sent once.")),
+    choice: Flag.String("choice").pipe(
+      Flag.atLeast(0),
+      Flag.withDescription("A short answer, as a button under the message, or in a numbered list where the chat app shows no buttons. Give one --choice for each."),
+    ),
     bot,
   },
   (input) =>
     Effect.gen(function* () {
       const id = yield* resolveBot(input.bot);
-      const body = { to: input.to, text: textOrStdin(input.text), ...(Option.isSome(input.id) ? { id: input.id.value } : {}) };
+      const body = {
+        to: input.to,
+        text: textOrStdin(input.text),
+        ...(Option.isSome(input.id) ? { id: input.id.value } : {}),
+        ...(input.choice.length ? { choices: input.choice } : {}),
+      };
       yield* printResult(yield* control(id, "POST", "/send", body));
     }),
 ).pipe(Command.withDescription("Send a message."));
@@ -97,18 +106,18 @@ const context = Command.make("context", { bot }, (input) =>
   }),
 ).pipe(Command.withDescription("How much of the context window the conversation uses."));
 
-const turnPage = Command.make("turn-page", { note: Flag.String("note").pipe(Flag.withDescription("A message to yourself in the new context.")), bot }, (input) =>
+const turnPage = Command.make("turn-page", { bot }, (input) =>
   Effect.gen(function* () {
     const id = yield* resolveBot(input.bot);
-    yield* printResult(yield* control(id, "POST", "/turn-page", { note: input.note }));
+    yield* printResult(yield* control(id, "POST", "/turn-page"));
   }),
-).pipe(Command.withDescription("Start a fresh context. Write notes.md first."));
+).pipe(Command.withDescription("Start a fresh context, which begins with notes.md."));
 
 const children = Command.make(
   "children",
   {
     stop: Flag.String("stop").pipe(Flag.optional, Flag.withDescription("Stop the child with this ID, what it runs and the children it started. In a child's commands, only a child it started.")),
-    all: Flag.Boolean("stop-all").pipe(Flag.withDefault(false), Flag.withDescription("Stop every child; in a child's commands, every child it started.")),
+    all: Flag.Boolean("stop-all").pipe(Flag.withDefault(false), Flag.withDescription("Stop every child that works; in a child's commands, each of those it started.")),
     bot,
   },
   (input) =>
@@ -230,8 +239,17 @@ function duration(text: string) {
   return Effect.succeed(Number(match[1]) * { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "s" | "m" | "h" | "d"]);
 }
 
+function onCalendar(text: string): boolean {
+  const day = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  if (!day) return true;
+  const [year, month, date] = [Number(day[1]), Number(day[2]), Number(day[3])];
+  const real = new Date(Date.UTC(year, month - 1, date));
+  return real.getUTCMonth() === month - 1 && real.getUTCDate() === date;
+}
+
 function time(text: string) {
-  const value = /^\d{12,}$/.test(text) ? Number(text) : Date.parse(text.trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T"));
+  const local = text.trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T").replace(/^\d{4}-\d{2}-\d{2}$/, "$&T00:00");
+  const value = /^\d{12,}$/.test(text) ? Number(text) : onCalendar(local) ? Date.parse(local) : Number.NaN;
   if (!Number.isFinite(value)) return Effect.fail(userError(`bad time ${JSON.stringify(text)}; use for example "2026-10-28 09:00" (local time) or Unix ms`));
   return Effect.succeed(value);
 }

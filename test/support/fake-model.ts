@@ -7,6 +7,7 @@ export interface FakeRequest {
   readonly system: string;
   readonly prompt: string;
   readonly messages: readonly { role: string; content: string; images: number; toolCalls?: readonly string[] }[];
+  readonly pictures: readonly { type: string; bytes: number }[];
   readonly tools: readonly string[];
   readonly session?: string;
   readonly maxTokens?: number;
@@ -16,7 +17,7 @@ export interface FakeRequest {
 }
 
 export type FakeReply =
-  | { readonly text: string }
+  | { readonly text: string; readonly finish?: string }
   | { readonly call: { readonly name: string; readonly arguments: Record<string, unknown> }; readonly finish?: string }
   | { readonly calls: readonly { readonly name: string; readonly arguments: Record<string, unknown> }[] }
   | { readonly fail: { readonly status: number; readonly message: string; readonly headers?: Record<string, string> } };
@@ -28,8 +29,8 @@ export interface FakeModel {
 }
 
 export async function startFakeModel(
-  script: (request: FakeRequest) => FakeReply | Promise<FakeReply> = coworker,
-  options: { delayMs?: number; memory?: (request: FakeRequest) => FakeReply | Promise<FakeReply>; promptTokens?: number | (() => number) } = {},
+  script: (request: FakeRequest, key?: string) => FakeReply | Promise<FakeReply> = coworker,
+  options: { delayMs?: number; promptTokens?: number | (() => number) } = {},
 ): Promise<FakeModel> {
   const requests: FakeRequest[] = [];
   let calls = 0;
@@ -47,10 +48,11 @@ export async function startFakeModel(
       const session = req.headers["session_id"];
       const [title, referer] = [req.headers["x-openrouter-title"], req.headers["http-referer"]].map((value) => (typeof value === "string" ? value : undefined));
       const app = title !== undefined || referer !== undefined ? { app: { ...(title ? { title } : {}), ...(referer ? { referer } : {}) } } : {};
+      const key = req.headers.authorization?.replace(/^Bearer /, "");
       const request = { ...toRequest(body), ...(typeof session === "string" ? { session } : {}), ...app };
       requests.push(request);
       if (options.delayMs) await new Promise((resolve) => setTimeout(resolve, options.delayMs));
-      const reply = isMemoryPass(request) || isTidy(request) ? await (options.memory ?? noMemory)(request) : await script(request);
+      const reply = await script(request, key);
       if (res.destroyed) return;
       if ("fail" in reply) {
         res.writeHead(reply.fail.status, { "content-type": "application/json", ...reply.fail.headers });
@@ -70,7 +72,7 @@ export async function startFakeModel(
               function: { name: call.name, arguments: JSON.stringify(call.arguments) },
             })),
           };
-      const finish = "text" in reply ? "stop" : "call" in reply ? (reply.finish ?? "tool_calls") : "tool_calls";
+      const finish = "text" in reply ? (reply.finish ?? "stop") : "call" in reply ? (reply.finish ?? "tool_calls") : "tool_calls";
       const prompt = (typeof options.promptTokens === "function" ? options.promptTokens() : options.promptTokens) ?? 100;
       const usage = { prompt_tokens: prompt, completion_tokens: 10, total_tokens: prompt + 10, prompt_tokens_details: { cached_tokens: (prompt * 4) / 5 } };
       if (body.stream === false) {
@@ -120,7 +122,7 @@ export function judgeRequests(model: FakeModel): FakeRequest[] {
 }
 
 export function agentRequests(model: FakeModel): FakeRequest[] {
-  return model.requests.filter((request) => !isJudge(request) && !isMemoryPass(request) && !isTidy(request) && !isPing(request));
+  return model.requests.filter((request) => !isJudge(request) && !isPing(request));
 }
 
 export function isPing(request: FakeRequest): boolean {
@@ -131,20 +133,8 @@ export function lastUser(request: FakeRequest): string {
   return request.messages.findLast((message) => message.role === "user")?.content ?? "";
 }
 
-export function isMemoryPass(request: FakeRequest): boolean {
-  return lastUser(request).startsWith("You are now acting as the memory extraction subagent");
-}
-
 export function isChild(request: FakeRequest): boolean {
   return request.system.includes("You are a child agent of");
-}
-
-export function isTidy(request: FakeRequest): boolean {
-  return lastUser(request).startsWith("# Memory tidy");
-}
-
-function noMemory(request: FakeRequest): FakeReply {
-  return { text: isTidy(request) ? "Nothing changed." : "Nothing to save." };
 }
 
 export function wakes(model: FakeModel): string[] {
@@ -175,13 +165,13 @@ export function newTexts(request: FakeRequest): string[] {
     .map((message) => message.text ?? message.parts?.map((part) => part.text ?? "").join(" ") ?? "");
 }
 
-function isJudge(request: FakeRequest): boolean {
+export function isJudge(request: FakeRequest): boolean {
   return request.system.startsWith("You judge events");
 }
 
 interface OpenAiMessage {
   role: string;
-  content: string | { type: string; text?: string }[] | null;
+  content: string | { type: string; text?: string; image_url?: { url: string } }[] | null;
   tool_calls?: { function: { name: string } }[];
 }
 
@@ -203,6 +193,12 @@ function toRequest(body: { model: string; messages: OpenAiMessage[]; tools?: { f
         images: typeof message.content === "string" ? 0 : (message.content ?? []).filter((part) => part.type === "image_url").length,
         ...(message.tool_calls ? { toolCalls: message.tool_calls.map((call) => call.function.name) } : {}),
       })),
+    pictures: body.messages
+      .flatMap((message) => (typeof message.content === "string" ? [] : (message.content ?? [])))
+      .flatMap((part) => {
+        const [, type, data] = /^data:([^;]+);base64,(.*)$/s.exec(part.image_url?.url ?? "") ?? [];
+        return type && data ? [{ type, bytes: Buffer.byteLength(data, "base64") }] : [];
+      }),
     tools: (body.tools ?? []).map((tool) => tool.function.name),
     ...(body.max_tokens !== undefined || body.max_completion_tokens !== undefined ? { maxTokens: body.max_tokens ?? body.max_completion_tokens } : {}),
     ...(body.prompt_cache_retention !== undefined ? { cacheRetention: body.prompt_cache_retention } : {}),

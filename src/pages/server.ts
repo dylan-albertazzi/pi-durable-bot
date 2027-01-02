@@ -1,13 +1,14 @@
 import { realpath } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { WebSocketServer } from "ws";
 import type { Print } from "../gateway/config.ts";
 import { MAX_FILE_BYTES } from "../gateway/files.ts";
 import { CHAT_COOKIE, type StoppedChats } from "./chat.ts";
 import { renderChatEnded, renderChatPage } from "./chat-page.ts";
 import { DESKTOP_COOKIE } from "./desktop.ts";
-import { desktopHeaders, pickLang, renderDesktopEnded, renderDesktopPage } from "./desktop-page.ts";
+import { desktopHeaders, renderDesktopEnded, renderDesktopPage } from "./desktop-page.ts";
 import { contentType, openFile, pageFolder, pathSegments, type Resolved } from "./files.ts";
 import { LOGIN_COOKIE, LOGIN_MINUTES } from "./login.ts";
 import { renderLoginEnded, renderLoginPage } from "./login-page.ts";
@@ -115,8 +116,12 @@ export class PageRequests {
       const [, token, rest] = page;
       if (rest === undefined) return redirectToFolder(response, method, token, query);
       const found = await this.#openLink(token!);
-      if (!found) return text(response, 404, "Not found.");
       const sub = rest.slice(1);
+      if (!found) {
+        const stopped = await this.#host.stoppedLinks?.()?.livePage(token!);
+        if (!stopped) return text(response, 404, "Not found.");
+        return sub.startsWith("__pots/") ? text(response, 503, notRunning(stopped).error) : notRunningPage(request, response, stopped, path);
+      }
       if (sub === "__pots/info") return method === "GET" ? this.#info(response, found.bot, found.link) : text(response, 405, "Use GET.");
       if (sub === "__pots/submit") return method === "POST" ? this.#submit(request, response, found.bot, found.link) : text(response, 405, "Use POST.");
       if (sub.startsWith("__pots/kit/")) return this.#kit(request, response, sub.slice("__pots/kit/".length));
@@ -125,7 +130,7 @@ export class PageRequests {
       return this.#file(request, response, found.bot, found.link, sub, query);
     }
     const secret = SECRET_PATH.exec(path);
-    if (secret) return this.#secret(request, response, secret[1]!);
+    if (secret) return this.#secret(request, response, secret[1]!, path, query);
     const desktop = DESKTOP_PATH.exec(path);
     if (desktop) return this.#desktop(request, response, desktop[1]!, desktop[2], query);
     const login = LOGIN_PATH.exec(path);
@@ -221,8 +226,7 @@ export class PageRequests {
   async #desktop(request: IncomingMessage, response: ServerResponse, token: string, rest: string | undefined, query: string): Promise<void> {
     const method = request.method ?? "GET";
     if (rest === undefined) return redirectToFolder(response, method, token, query);
-    const chosen = cookie(request, LANGUAGE_COOKIE);
-    const lang = chosen === "en" || chosen === "zh" ? chosen : pickLang(request.headers["accept-language"]);
+    const lang = pageLanguage(request, language());
     for (const [name, value] of Object.entries(desktopHeaders([request.headers.host, ...this.#host.publicHosts()]))) response.setHeader(name, value);
     const bot = await this.#desktopOwner(token);
     const stopped = bot ? undefined : this.#notRunning("bot_desktop_links", token);
@@ -437,7 +441,7 @@ export class PageRequests {
             : rest === "/try"
               ? await setup.try(token, secret, String(value.model ?? ""))
               : rest === "/local"
-                ? await setup.local(token, secret, { server: value.server, baseUrl: value.baseUrl, apiKey: value.apiKey, model: value.model, contextWindow: value.contextWindow, replace: value.replace })
+                ? await setup.local(token, secret, { server: value.server, baseUrl: value.baseUrl, apiKey: value.apiKey, model: value.model })
                 : rest === "/handoff"
                   ? await setup.handoff(token, secret)
                   : await setup.make(token, secret, String(value.name ?? ""), pickLanguage(undefined, lang, typeof value.language === "string" ? value.language : undefined), typeof value.model === "string" ? value.model : undefined);
@@ -548,9 +552,7 @@ export class PageRequests {
     const resolved = await openFile(folder, segments, sub === "" || sub.endsWith("/"), true);
     if (!resolved) return text(response, 404, "Not found.");
     if (resolved.kind === "folder") return redirect(response, `${sub.split("/").pop()}/${query}`);
-    if (!contentType(resolved.path).startsWith("text/html")) return sendFile(request, response, resolved);
-    const after = await bot.version(link.page);
-    await sendFile(request, response, resolved, before !== undefined && before === after ? after : undefined);
+    await sendFile(request, response, resolved, async () => ((await bot.version(link.page)) === before ? before : undefined));
   }
 
   async #kit(request: IncomingMessage, response: ServerResponse, sub: string): Promise<void> {
@@ -590,9 +592,11 @@ export class PageRequests {
     json(response, 200, { ok: true });
   }
 
-  async #secret(request: IncomingMessage, response: ServerResponse, token: string): Promise<void> {
+  async #secret(request: IncomingMessage, response: ServerResponse, token: string, path: string, query: string): Promise<void> {
     for (const [name, value] of Object.entries(SECRET_PAGE_HEADERS)) response.setHeader(name, value);
     const method = request.method ?? "GET";
+    // A sandboxed page sends its form from an opaque origin, so the browser leaves out the SameSite=Lax language cookie: https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
+    const lang = pageLanguage(request, language(), new URLSearchParams(query).get("lang") ?? undefined);
     let found: { bot: BotPages; view: NonNullable<Awaited<ReturnType<BotPages["secretLink"]>>> } | undefined;
     for (const bot of this.#host.bots()) {
       const view = await bot.secretLink(token);
@@ -601,37 +605,47 @@ export class PageRequests {
         break;
       }
     }
-    if (!found) return html(response, 404, renderNotFound());
+    if (!found) {
+      const stopped = this.#notRunning("bot_secret_links", token);
+      if (!stopped) return html(response, 404, renderNotFound(lang));
+      if (method === "POST") return redirect(response, path.endsWith("/") ? "./" : token, 303);
+      return notRunningPage(request, response, stopped, path);
+    }
     const { bot, view } = found;
     if (method === "GET" || method === "HEAD") {
-      if (view.state === "used") return html(response, 410, renderSecretUsed());
-      if (view.state === "expired") return html(response, 410, renderSecretExpired());
-      return html(response, 200, renderSecretForm(view, bot.botName, { quickTunnel: this.#host.quickTunnel(), now: Date.now() }));
+      if (view.state === "used") return html(response, 410, renderSecretUsed(lang));
+      if (view.state === "expired") return html(response, 410, renderSecretExpired(lang));
+      return html(response, 200, renderSecretForm(view, bot.botName, { lang, quickTunnel: this.#host.quickTunnel(), now: Date.now() }));
     }
-    if (method !== "POST") return html(response, 405, renderNotFound());
+    if (method !== "POST") return html(response, 405, renderNotFound(lang));
     const body = await readBody(request);
-    if (!body) return html(response, 400, renderFailed(`The form is over ${MAX_BODY / 1024} KB.`), true);
+    if (!body) return html(response, 400, renderFailed(lang, { formOverKb: MAX_BODY / 1024 }), true);
     let result: Awaited<ReturnType<BotPages["submitSecret"]>>;
     try {
       result = await bot.submitSecret(token, new URLSearchParams(body.toString("utf8")));
     } catch (error) {
       this.#host.print("secret page failed", { link: view.id, error: error instanceof Error ? error.message : String(error) });
-      return html(response, 500, renderFailed("Pots could not save the values on its computer."));
+      return html(response, 500, renderFailed(lang, "not written"));
     }
-    if (result === "saved") return html(response, 200, renderSecretSaved(view, bot.botName));
-    if (result === "used") return html(response, 409, renderSecretUsed());
-    if (result === "expired") return html(response, 410, renderSecretExpired());
-    if (result === "missing") return html(response, 404, renderNotFound());
-    html(response, 400, renderSecretForm(view, bot.botName, { quickTunnel: this.#host.quickTunnel(), now: Date.now(), problem: result.problem }));
+    if (result === "saved") return html(response, 200, renderSecretSaved(lang, view, bot.botName));
+    if (result === "used") return html(response, 409, renderSecretUsed(lang));
+    if (result === "expired") return html(response, 410, renderSecretExpired(lang));
+    if (result === "missing") return html(response, 404, renderNotFound(lang));
+    html(response, 400, renderSecretForm(view, bot.botName, { lang, quickTunnel: this.#host.quickTunnel(), now: Date.now(), problem: result.problem }));
   }
 }
 
-function pageLanguage(request: IncomingMessage, fallback: Language): Language {
-  return pickLanguage(request.headers["accept-language"], fallback, cookie(request, LANGUAGE_COOKIE));
+function pageLanguage(request: IncomingMessage, fallback: Language, shownIn?: string): Language {
+  return pickLanguage(request.headers["accept-language"], fallback, cookie(request, LANGUAGE_COOKIE) ?? shownIn);
 }
 
-function notRunning(stopped: StoppedLink) {
+function notRunning(stopped: { name: string }) {
   return { ok: false, code: "not-running", error: `${stopped.name} is not running now; try again once it runs.` };
+}
+
+function notRunningPage(request: IncomingMessage, response: ServerResponse, stopped: { name: string }, path: string): void {
+  for (const [name, value] of Object.entries(setupHeaders())) response.setHeader(name, value);
+  html(response, 503, renderNotRunning(stopped.name, pageLanguage(request, language()), `${"../".repeat(path.split("/").length - 2)}__pots/kit/`));
 }
 
 function originError(lang: Language) {
@@ -731,13 +745,14 @@ function redirectToFolder(response: ServerResponse, method: string, token: strin
   return method === "GET" || method === "HEAD" ? redirect(response, `${token}/${query}`) : text(response, 404, "Not found.");
 }
 
-function redirect(response: ServerResponse, location: string): void {
-  response.writeHead(301, { location, "cache-control": "no-store" });
+function redirect(response: ServerResponse, location: string, status = 301): void {
+  response.writeHead(status, { location, "cache-control": "no-store" });
   response.end();
 }
 
-async function sendFile(request: IncomingMessage, response: ServerResponse, file: Extract<Resolved, { kind: "file" }>, version?: string): Promise<void> {
-  const { size, handle } = file;
+async function sendFile(request: IncomingMessage, response: ServerResponse, file: Extract<Resolved, { kind: "file" }>, unchangedVersion?: () => Promise<string | undefined>): Promise<void> {
+  await using handle = file.handle;
+  const { size } = file;
   const etag = `W/"${size.toString(16)}-${Math.floor(file.mtimeMs).toString(16)}"`;
   const headers: Record<string, string | number> = {
     "content-type": contentType(file.path),
@@ -751,10 +766,10 @@ async function sendFile(request: IncomingMessage, response: ServerResponse, file
     headers["cache-control"] = "no-store";
     delete headers.etag;
     delete headers["last-modified"];
+    const version = await unchangedVersion?.();
     if (version !== undefined) headers["server-timing"] = `${VERSION_TIMING};desc="${version}"`;
   }
-  const done = async (status: number, extra: Record<string, string | number> = {}) => {
-    await handle.close().catch(() => {});
+  const done = (status: number, extra: Record<string, string | number> = {}) => {
     response.writeHead(status, { ...headers, ...extra });
     response.end();
   };
@@ -775,8 +790,5 @@ async function sendFile(request: IncomingMessage, response: ServerResponse, file
   if (request.method === "HEAD" || size === 0) return done(status, { "content-length": size === 0 ? 0 : end - start + 1 });
   headers["content-length"] = end - start + 1;
   response.writeHead(status, headers);
-  const stream = handle.createReadStream({ start, end, autoClose: true });
-  stream.on("error", () => response.destroy());
-  response.on("close", () => stream.destroy());
-  stream.pipe(response);
+  await pipeline(handle.createReadStream({ start, end }), response).catch(() => {});
 }

@@ -43,7 +43,7 @@ The `call` tool, with the channel's `id` (`telegram`), calls any method of the B
 
 **Tables** need nothing more: `send` posts a rich message, and a Markdown table in your text shows as a table, with at most 20 columns. In a chat that does not take rich messages, it shows as plain text; a large table goes in a page (the pages skill).
 
-**Buttons** go under a message as an inline keyboard. Post the message yourself with `call`: `sendMessage` ([reference](https://core.telegram.org/bots/api#sendmessage)) with `reply_markup.inline_keyboard` ([reference](https://core.telegram.org/bots/api#inlinekeyboardmarkup)), a list of rows, each a list of buttons. For rich formatting, use `sendRichMessage` with `"rich_message": {"markdown": "…"}` and the same `reply_markup`. In a topic, add `message_thread_id`.
+**Buttons** go under a message as an inline keyboard. `send` puts its `choices`, a few short answers to a question, there as single-use buttons (below). For other buttons, post the message yourself with `call`: `sendMessage` ([reference](https://core.telegram.org/bots/api#sendmessage)) with `reply_markup.inline_keyboard` ([reference](https://core.telegram.org/bots/api#inlinekeyboardmarkup)), a list of rows, each a list of buttons. For rich formatting, use `sendRichMessage` with `"rich_message": {"markdown": "…"}` and the same `reply_markup`. In a topic, add `message_thread_id`.
 
 `call telegram sendMessage {"chat_id": -1001234567890, "text": "Where should I deploy release 4.2?", "reply_markup": {"inline_keyboard": [[{"text": "Test", "callback_data": "deploy:test"}, {"text": "Production", "callback_data": "deploy:prod", "style": "danger"}]]}}`
 
@@ -90,5 +90,5 @@ To send a file, give its local path to `call`: `call <channel id> sendDocument {
 - The Bot API cannot read history. Messages that came while you were not running arrive when you connect again, but only from the last 24 hours.
 - Telegram does not say when a message is deleted.
 - Service messages, such as a pin, a new group name or a closed topic, are `system` events in the log, not messages; their text says what happened, and a pin is about the pinned message.
-- If the computer stops between Telegram taking a message you sent and Pots recording it, the message can go out twice.
+- If the computer stops between Telegram taking a message you sent and Pots recording it, Pots cannot know that it went out. It does not send it again; you decide.
 - You have at most one reaction on a message. A new one takes the place of the old one.

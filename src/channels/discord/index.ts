@@ -1,6 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
@@ -8,9 +8,10 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DiscordFormatConverter } from "@chat-adapter/discord";
 import { convertEmojiPlaceholders, defaultEmojiResolver } from "chat";
-import { ChannelType, Client, ComponentType, DiscordAPIError, Events, GatewayIntentBits, HTTPError, InteractionResponseType, InteractionType, MessageReferenceType, MessageType, REST, type RequestMethod } from "discord.js";
+import { ButtonStyle, ChannelType, Client, ComponentType, DefaultRestOptions, DiscordAPIError, Events, GatewayCloseCodes, GatewayIntentBits, HTTPError, InteractionResponseType, InteractionType, MessageReferenceType, MessageType, REST, type RequestMethod, SimpleShardingStrategy } from "discord.js";
 import type {
   Address,
+  AutomaticLine,
   ButtonPress,
   ChannelAdapter,
   ChannelConfig,
@@ -18,16 +19,22 @@ import type {
   ChannelSink,
   FileInfo,
   Happening,
+  MissedMessages,
   PersonInfo,
   PlaceInfo,
   PreviewInfo,
+  SavedStarts,
   SentMessage,
   WorkingSign,
 } from "../../core/channel.ts";
-import { expandHome, readSecrets, writeState } from "../../core/env-file.ts";
+import { beforePost, nestedOf, NotSent, Unclear } from "../../core/channel.ts";
+import { type Choices, choiceId } from "../../core/choices.ts";
+import { expandHome, readSecrets } from "../../core/env-file.ts";
 import { noForm, onceId, parseFormId } from "../../core/forms.ts";
-import { CatchUp, type CatchUpRecord, readCatchUp } from "../catch-up.ts";
 import { linkBareUrls } from "../markdown.ts";
+import { savedStarts } from "../saved-starts.ts";
+import { notConnected } from "../../core/not-connected.ts";
+import { download } from "../../core/request.ts";
 
 type Raw =
   | { source: "gateway"; at: number; t: string; d: any; parent?: string; form?: FormClick }
@@ -111,6 +118,9 @@ const THREADS = new Set<number>([ChannelType.AnnouncementThread, ChannelType.Pub
 const THREAD_PARENTS = new Set<number>([ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum, ChannelType.GuildMedia]);
 const FORUMS = new Set<number>([ChannelType.GuildForum, ChannelType.GuildMedia]);
 const BUTTON_LABEL_MAX = 80;
+/** A message without the components V2 flag has at most 5 action rows, of at most 5 buttons each: https://docs.discord.com/developers/components/reference#legacy-message-component-behavior https://docs.discord.com/developers/components/reference#action-row */
+const ROWS_MAX = 5;
+const BUTTONS_IN_ROW = 5;
 const WRITTEN = new Set<number>([MessageType.Default, MessageType.Reply, MessageType.ChatInputCommand, MessageType.ContextMenuCommand]);
 const SYSTEM_TEXT: Partial<Record<number, (content: string) => string>> = {
   [MessageType.ChannelPinnedMessage]: () => "pinned a message",
@@ -129,19 +139,7 @@ const SYSTEM_TEXT: Partial<Record<number, (content: string) => string>> = {
 const MAX_LENGTH = 2000;
 const CACHE_TTL_MS = 60 * 60_000;
 const DISCORD_EPOCH = 1420070400000n;
-const STORED = new Set([
-  "MESSAGE_CREATE",
-  "MESSAGE_UPDATE",
-  "MESSAGE_DELETE",
-  "MESSAGE_DELETE_BULK",
-  "MESSAGE_REACTION_ADD",
-  "MESSAGE_REACTION_REMOVE",
-  "INTERACTION_CREATE",
-  "THREAD_CREATE",
-  "THREAD_UPDATE",
-  "THREAD_DELETE",
-]);
-const KEPT = new Set(["READY", "GUILD_CREATE", "GUILD_DELETE", "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "THREAD_LIST_SYNC"]);
+const SKIPPED = new Set(["RESUMED"]);
 const CDN_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 
 /** The Chat SDK's Markdown converter turns any plain "@name", "@everyone" too, into "<@name>": https://github.com/vercel/chat/blob/%40chat-adapter/discord%404.47.0/packages/adapter-discord/src/markdown.ts#L65-L67 */
@@ -163,26 +161,54 @@ export function createChannel(config: ChannelConfig, env: ChannelEnv): ChannelAd
   return new DiscordChannel(config.id, secretsFile(config), env);
 }
 
+interface Shard {
+  internalConnect(): Promise<void>;
+  readonly connection: { readonly readyState: number; on(event: "error", listener: () => void): void; terminate(): void } | null;
+}
+
+/**
+ * destroy() leaves a shard that waits to connect again, and one that is not made yet, and they connect after it.
+ * It closes only an open socket, and takes the error listener off any other: https://github.com/discordjs/discord.js/blob/%40discordjs/ws%401.2.3/packages/ws/src/ws/WebSocketShard.ts
+ */
+class OwnShards extends SimpleShardingStrategy {
+  readonly #stopped: () => boolean;
+
+  constructor(manager: ConstructorParameters<typeof SimpleShardingStrategy>[0], stopped: () => boolean) {
+    super(manager);
+    this.#stopped = stopped;
+  }
+
+  override async connect(): Promise<void> {
+    if (this.#stopped()) throw new Error("the channel stopped");
+    await super.connect();
+  }
+
+  override async destroy(options?: Parameters<SimpleShardingStrategy["destroy"]>[0]): Promise<void> {
+    for (const shard of (this as unknown as { shards: Map<number, Shard> }).shards.values()) {
+      shard.internalConnect = async () => {};
+      shard.connection?.on("error", () => {});
+      if (shard.connection?.readyState !== WebSocket.OPEN) shard.connection?.terminate();
+    }
+    await super.destroy(options);
+  }
+}
+
 export class DiscordChannel implements ChannelAdapter {
   readonly id: string;
   readonly #secrets: string;
   readonly #env: ChannelEnv;
   readonly #api: string;
   #client?: Client;
+  #requests?: REST;
+  #postingRest?: REST;
   #typingRest?: REST;
   #sink?: ChannelSink;
   #botUserId?: string;
   /** A resume names a dispatch by its gateway session and sequence number: https://docs.discord.com/developers/events/gateway#preparing-to-resume */
   #session?: string;
-  #readies = 0;
-  #lastEventAt = 0;
   #running = new AbortController();
-  readonly #stateFile: string;
-  readonly #state: CatchUpRecord<string>;
-  readonly #catchUp: CatchUp<string>;
   readonly #servers = new Set<string>();
   #storing: Promise<void> = Promise.resolve();
-  #refilling: Promise<void> = Promise.resolve();
   readonly #channels = new Map<string, { channel: ApiChannel; at: number }>();
   readonly #guilds = new Map<string, { guild: GuildInfo; at: number }>();
   readonly #people = new Map<string, { person: PersonInfo; at: number }>();
@@ -193,9 +219,6 @@ export class DiscordChannel implements ChannelAdapter {
     this.#secrets = secrets;
     this.#env = env;
     this.#api = api;
-    this.#stateFile = join(env.botDir, "channels", `${id}.json`);
-    this.#state = readState(this.#stateFile);
-    this.#catchUp = new CatchUp(this.#state, (a, b) => BigInt(a) < BigInt(b));
   }
 
   get me(): PersonInfo | undefined {
@@ -203,26 +226,16 @@ export class DiscordChannel implements ChannelAdapter {
   }
 
   get #rest(): REST {
-    if (!this.#client) throw new Error(`channel ${this.id} is not started`);
-    return this.#client.rest;
+    if (!this.#requests) throw new NotSent(`channel ${this.id} is not started`);
+    return this.#requests;
   }
 
   /** Only a resumed gateway session gets the events it missed: https://docs.discord.com/developers/events/gateway#resuming */
   async start(sink: ChannelSink): Promise<void> {
-    const { DISCORD_BOT_TOKEN: token } = readSecrets(this.#secrets, SECRET_KEYS);
-    const lastAlive = sink.lastAlive();
-    if (lastAlive !== undefined) {
-      const newest: [string, string][] = [];
-      for (const place of await sink.places()) {
-        const message = await sink.newestMessage(place);
-        const parsed = message ? this.#tryParse(message) : undefined;
-        if (parsed && "message" in parsed && parsed.message) newest.push([parsed.channel, parsed.message]);
-      }
-      this.#catchUp.missed(snowflakeAt(lastAlive), newest);
-      writeState(this.#stateFile, this.#state, 2);
-    }
+    // login() takes a "Bot " prefix off the token, and the REST client adds its own: https://github.com/discordjs/discord.js/blob/14.28.1/packages/discord.js/src/client/Client.js#L218 https://github.com/discordjs/discord.js/blob/%40discordjs/rest%402.6.3/packages/rest/src/lib/utils/constants.ts#L20 https://github.com/discordjs/discord.js/blob/%40discordjs/rest%402.6.3/packages/rest/src/lib/REST.ts#L316
+    const token = readSecrets(this.#secrets, SECRET_KEYS).DISCORD_BOT_TOKEN!.replace(/^(Bot|Bearer)\s*/i, "");
     this.#running = new AbortController();
-    const client = new Client({
+    const client: Client = new Client({
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
@@ -232,14 +245,42 @@ export class DiscordChannel implements ChannelAdapter {
         GatewayIntentBits.DirectMessageReactions,
       ],
       rest: { api: this.#api },
+      ws: { buildStrategy: (manager) => new OwnShards(manager, () => this.#client !== client) },
     });
-    (client as unknown as EventEmitter).on(Events.Raw, (packet: { t: string | null; s: number | null; d: any }) => this.#receive(sink, packet));
+    let connection: object | undefined;
+    let connectedOnce = false;
+    let replayed = true;
+    let problem: string | undefined;
+    (client as unknown as EventEmitter).on(Events.Raw, (packet: { t: string | null; s: number | null; d: any }) => {
+      this.#receive(sink, packet);
+      if (packet.t !== "READY" && packet.t !== "RESUMED") return;
+      const opened = (connection = {});
+      problem = undefined;
+      if (!connectedOnce) return void (connectedOnce = true);
+      if (packet.t === "READY") replayed = false;
+      this.#storing = this.#storing.then(() => {
+        if (connection !== opened) return;
+        sink.connection({ state: "back", replayed });
+        replayed = true;
+      });
+    });
     client.on(Events.Error, (error) => sink.log("discord.js error", { error: String(error) }));
-    client.on(Events.ShardError, (error) => sink.log("gateway error", { error: String(error) }));
-    client.on(Events.ShardDisconnect, (event) => sink.log("Discord closed the gateway, and it will not reconnect", { code: event.code }));
+    client.on(Events.ShardError, (error) => {
+      problem = error.message;
+      sink.log("gateway error", { error: String(error) });
+    });
+    client.on(Events.ShardReconnecting, () => {
+      if (connection) sink.connection({ state: "dropped", reason: problem ?? "the connection closed" });
+      connection = undefined;
+    });
+    client.on(Events.ShardDisconnect, ({ code }) => {
+      if (connectedOnce) sink.connection({ state: "gave up", reason: `Discord closed the connection with code ${code}, ${GatewayCloseCodes[code] ?? "unknown"}` });
+    });
     this.#client = client;
     this.#sink = sink;
-    this.#readies = 0;
+    this.#requests = new REST({ api: this.#api, makeRequest: watchedRequest, hashSweepInterval: 0, handlerSweepInterval: 0 }).setToken(token);
+    this.#postingRest = new REST({ api: this.#api, retries: 0, makeRequest: watchedRequest, hashSweepInterval: 0, handlerSweepInterval: 0 }).setToken(token);
+    this.#typingRest = new REST({ api: this.#api, retries: 0, rejectOnRateLimit: () => true, hashSweepInterval: 0, handlerSweepInterval: 0 }).setToken(token);
     try {
       await client.login(token);
     } catch (error) {
@@ -248,59 +289,47 @@ export class DiscordChannel implements ChannelAdapter {
       }
       throw error;
     }
-    // login() takes a "Bot " prefix off the token, and the REST client adds its own: https://github.com/discordjs/discord.js/blob/14.28.1/packages/discord.js/src/client/Client.js#L218 https://github.com/discordjs/discord.js/blob/%40discordjs/rest%402.6.3/packages/rest/src/lib/utils/constants.ts#L20 https://github.com/discordjs/discord.js/blob/%40discordjs/rest%402.6.3/packages/rest/src/lib/REST.ts#L316
-    this.#typingRest = new REST({ api: this.#api, retries: 0, rejectOnRateLimit: () => true, hashSweepInterval: 0, handlerSweepInterval: 0 }).setToken(client.token ?? token!);
+    if (this.#client !== client) throw new Error(`channel ${this.id} stopped while it started`);
     this.#botUserId ??= client.user?.id;
     if (!this.#botUserId) throw new Error("Discord did not say who the bot is");
   }
 
   async stop(): Promise<void> {
     const client = this.#client;
+    const running = this.#running;
     this.#client = undefined;
-    this.#typingRest = undefined;
-    this.#sink = undefined;
     await client?.destroy().catch(() => {});
-    this.#running.abort();
+    running.abort();
     await this.#storing;
+  }
+
+  savedStarts(): SavedStarts | undefined {
+    return savedStarts(join(this.#env.botDir, "channels", `${this.id}.json`), (channel) => this.place(channel), timeOf);
   }
 
   #receive(sink: ChannelSink, packet: { t: string | null; s: number | null; d: any }): void {
     const { t } = packet;
-    if (!t) return;
-    const previous = this.#lastEventAt;
-    this.#lastEventAt = Date.now();
-    if (!(STORED.has(t) || KEPT.has(t))) return;
+    if (!t || SKIPPED.has(t)) return;
     try {
       // discord.js handles the packet after the raw event and can change its data, as GUILD_CREATE sets shardId: https://github.com/discordjs/discord.js/blob/14.28.1/packages/discord.js/src/client/websocket/WebSocketManager.js#L233-L236 https://github.com/discordjs/discord.js/blob/14.28.1/packages/discord.js/src/client/websocket/handlers/GUILD_CREATE.js#L22
-      const d = structuredClone(packet.d);
+      const d = structuredClone(packet.d) ?? {};
       switch (t) {
         case "READY":
           this.#session = d.session_id;
           this.#botUserId = d.user.id;
           this.#servers.clear();
           for (const guild of d.guilds) this.#servers.add(guild.id);
-          if (this.#readies++ > 0) {
-            this.#catchUp.missed(snowflakeAt(previous - 60_000));
-            try {
-              writeState(this.#stateFile, this.#state, 2);
-            } catch (error) {
-              sink.log("could not keep where the backfill starts", { error: String(error) });
-            }
-            this.#refilling = this.#refilling.then(() => this.#backfill(sink)).catch((error) => sink.log("backfill failed", { error: String(error) }));
-          }
           return;
         case "GUILD_CREATE":
           this.#rememberGuild(d);
           if (this.#servers.has(d.id)) return;
           this.#servers.add(d.id);
-          this.#store(sink, `${t}:${d.id}:${d.joined_at}`, { source: "gateway", at: Date.now(), t, d: Object.fromEntries(Object.entries(d).filter(([, value]) => !Array.isArray(value))) });
+          this.#store(sink, `${t}:${d.id}:${d.joined_at}`, { source: "gateway", at: Date.now(), t, d: withoutLists(d) });
           return;
         case "GUILD_DELETE":
           // Unavailable is an outage; otherwise the bot left or was removed: https://docs.discord.com/developers/events/gateway-events#guild-delete
-          if (d.unavailable) return;
-          this.#servers.delete(d.id);
-          this.#store(sink, `${t}:${this.#session}:${packet.s}`, { source: "gateway", at: Date.now(), t, d });
-          return;
+          if (!d.unavailable) this.#servers.delete(d.id);
+          break;
         case "CHANNEL_CREATE":
         case "CHANNEL_UPDATE":
         case "THREAD_CREATE":
@@ -313,12 +342,11 @@ export class DiscordChannel implements ChannelAdapter {
           break;
         case "THREAD_LIST_SYNC":
           for (const thread of d.threads ?? []) this.#remember({ ...thread, guild_id: d.guild_id });
-          return;
+          break;
       }
-      if (!STORED.has(t)) return;
       const eventId = `${t}:${this.#session}:${packet.s}`;
       const parent = this.#parentOf(d.channel_id);
-      const raw: Raw = { source: "gateway", at: Date.now(), t, d, ...(parent ? { parent } : {}) };
+      const raw: Raw = { source: "gateway", at: Date.now(), t, d: t === "GUILD_UPDATE" ? withoutLists(d) : d, ...(parent ? { parent } : {}) };
       if (t !== "INTERACTION_CREATE") return this.#store(sink, eventId, raw);
       let once: ButtonPress | undefined;
       if (d.type === InteractionType.MessageComponent && d.data?.component_type === ComponentType.Button && onceId(d.data.custom_id) !== undefined && d.message?.id) {
@@ -404,7 +432,7 @@ export class DiscordChannel implements ChannelAdapter {
         sink.log("form not opened", { form: raw.form!.name, error: text });
         const { modal: _modal, opened: _opened, ...form } = raw.form!;
         const failed: Raw = { source: "form-failed", at: Date.now(), d: raw.d, ...(raw.parent ? { parent: raw.parent } : {}), form, error: text };
-        this.#store(sink, `form-failed:${interaction.id}`, failed);
+        this.#store({ ...sink, receive: sink.store }, `form-failed:${interaction.id}`, failed);
       }
     }
     const type =
@@ -506,7 +534,7 @@ export class DiscordChannel implements ChannelAdapter {
       case "THREAD_UPDATE":
       case "THREAD_DELETE": {
         const thread = d as ApiChannel;
-        if (!thread.parent_id) return [];
+        if (!thread.parent_id) return [this.#stateChange(raw)];
         const where = { place: thread.parent_id, thread: thread.id };
         const owner = t === "THREAD_CREATE" ? thread.owner_id : undefined;
         return [
@@ -526,6 +554,7 @@ export class DiscordChannel implements ChannelAdapter {
       case "GUILD_CREATE":
         return [{ kind: "join", at: Date.parse(d.joined_at) || at, ...this.#meAsPerson(), fromMe: false, text: `added to the server "${d.name}" (ID ${d.id})`, raw: d }];
       case "GUILD_DELETE": {
+        if (d.unavailable) return [this.#stateChange(raw)];
         const name = this.#guilds.get(d.id)?.guild.name;
         return [{ kind: "leave", at, ...this.#meAsPerson(), fromMe: false, text: `removed from the server ${name ? `"${name}" ` : ""}(ID ${d.id})`, raw: d }];
       }
@@ -534,8 +563,34 @@ export class DiscordChannel implements ChannelAdapter {
         if (d.type === InteractionType.ApplicationCommandAutocomplete) return [];
         return [await this.#interaction(d, at, parent ?? (THREADS.has(d.channel?.type) ? d.channel.parent_id : undefined), raw.form)];
       default:
-        return [];
+        return [this.#stateChange(raw)];
     }
+  }
+
+  /** Pots' intents choose these events, and no one asked for one of them: https://docs.discord.com/developers/events/gateway#list-of-intents */
+  #stateChange({ t, d, at, parent }: Extract<Raw, { source: "gateway" }>): Happening {
+    const channel: string | undefined = d.channel_id ?? (/^(VOICE_)?(CHANNEL|THREAD)_/.test(t) ? d.id : undefined);
+    const above = parent ?? this.#parentOf(channel);
+    const where = channel ? (above ? { place: above, thread: channel } : { place: channel }) : undefined;
+    const server: string | undefined = d.guild_id ?? (t.startsWith("GUILD_") ? d.id : undefined);
+    const type: number | undefined = where && (this.#channels.get(where.place)?.channel.type ?? (t.startsWith("CHANNEL_") ? d.type : undefined));
+    const isDm = type === DM || (type === undefined && !server);
+    const user: string | undefined = d.user?.id ?? d.user_id;
+    return {
+      kind: "state",
+      at,
+      ...(where
+        ? {
+            place: { address: this.place(where.place), kind: isDm ? "dm" : type === GROUP_DM ? "group" : FORUMS.has(type!) ? "forum" : "channel" },
+            ...(where.thread ? { thread: this.#threadAt(where) } : {}),
+            ...(d.message_id ? { message: this.#messageAt(where, d.message_id) } : {}),
+          }
+        : {}),
+      ...(user ? { person: { address: this.person(user) } } : {}),
+      fromMe: false,
+      text: where || !server ? t : `${t}, server ${server}`,
+      raw: d,
+    };
   }
 
   async #message(kind: "message" | "edit", message: ApiMessage, at: number, parent: string | undefined, sendId?: string): Promise<Happening[]> {
@@ -581,12 +636,7 @@ export class DiscordChannel implements ChannelAdapter {
     const author = answered.author;
     if (author !== undefined && author.id === this.#botUserId) return {};
     const { id, channel_id, guild_id, type, timestamp } = answered;
-    return {
-      nested: {
-        ...(author ? { person: this.person(author.id) } : {}),
-        raw: { ...message, referenced_message: { id, channel_id, guild_id, type, timestamp, author } },
-      },
-    };
+    return nestedOf([author ? this.person(author.id) : undefined], { ...message, referenced_message: { id, channel_id, guild_id, type, timestamp, author } });
   }
 
   async #system(message: ApiMessage, at: number, parent: string | undefined): Promise<Happening[]> {
@@ -861,106 +911,68 @@ export class DiscordChannel implements ChannelAdapter {
     this.#guilds.set(d.id, { guild, at: Date.now() });
   }
 
-  async backfill(sink: ChannelSink): Promise<void> {
-    const lastAlive = sink.lastAlive();
-    if (lastAlive === undefined) return;
-    const run = this.#refilling.then(() => this.#backfill(sink));
-    this.#refilling = run.catch(() => {});
-    await run;
-  }
-
-  #save(): void {
-    try {
-      writeState(this.#stateFile, this.#state, 2);
-    } catch (error) {
-      this.#env.log("could not keep where the backfill starts", { error: String(error) });
-    }
-  }
-
-  async #backfill(sink: ChannelSink): Promise<void> {
-    const stopping = this.#running.signal;
-    const catchUp = this.#catchUp;
-    const round = catchUp.round;
-    const rest = this.#rest;
-    let found = true;
-    const channels: ApiChannel[] = [];
-    const parents: ApiChannel[] = [];
+  async backfill(sink: ChannelSink, missed: MissedMessages): Promise<void> {
+    const places = new Map<string, { channels: ApiChannel[]; archives: boolean }>();
+    const listed = (id: string) => places.get(id) ?? places.set(id, { channels: [], archives: false }).get(id)!;
+    const unlisted = new Map<string, unknown>();
     for (const guild of await this.#myGuilds()) {
       try {
-        const listed = (await rest.get(`/guilds/${guild}/channels`)) as ApiChannel[];
-        const active = (await rest.get(`/guilds/${guild}/threads/active`)) as { threads?: ApiChannel[] };
-        for (const channel of [...listed, ...(active.threads ?? [])]) {
+        const channels = (await this.#rest.get(`/guilds/${guild}/channels`)) as ApiChannel[];
+        const active = (await this.#rest.get(`/guilds/${guild}/threads/active`)) as { threads?: ApiChannel[] };
+        for (const channel of [...channels, ...(active.threads ?? [])]) {
           this.#remember({ ...channel, guild_id: guild });
-          if (TEXT.has(channel.type) || THREADS.has(channel.type)) channels.push(channel);
-          if (THREAD_PARENTS.has(channel.type)) parents.push(channel);
+          if (THREAD_PARENTS.has(channel.type)) listed(channel.id).archives = true;
+          if (TEXT.has(channel.type)) listed(channel.id).channels.push(channel);
+          if (THREADS.has(channel.type)) listed(channel.parent_id ?? channel.id).channels.push(channel);
         }
       } catch (error) {
-        sink.log("backfill skipped a server", { server: guild, error: String(error) });
-        found = false;
+        sink.log("backfill could not list a server", { server: guild, error: String(error) });
+        unlisted.set(guild, error);
       }
     }
-    const known = new Set(channels.map((channel) => channel.id));
-    const failed = new Set<string>();
-    // A thread archives after a while without activity, and an archived thread is not active: https://docs.discord.com/developers/topics/threads#active-%26-archived-threads
-    for (const parent of parents) {
-      const start = catchUp.startOf(parent.id);
-      if (!start) continue;
-      try {
-        for (const thread of await this.#archivedSince(parent.id, timeOf(start))) {
-          if (known.has(thread.id)) continue;
-          known.add(thread.id);
-          channels.push(this.#remember({ ...thread, guild_id: parent.guild_id ?? thread.guild_id }));
-        }
-      } catch (error) {
-        if (noAccess(error)) continue;
-        sink.log("backfill skipped a place", { channel: parent.id, error: String(error) });
-        failed.add(parent.id);
-      }
+    for (const [place, { channels, archives }] of places) {
+      await missed.read(this.place(place), async (since) => {
+        const known = new Set(channels.map((channel) => channel.id));
+        // A thread archives after a while without activity, and an archived thread is not active: https://docs.discord.com/developers/topics/threads#active-%26-archived-threads
+        const archived = archives ? await this.#archivedSince(place, since).catch(noneWithoutAccess) : [];
+        await this.#backfillChannels(sink, [...channels, ...archived.filter((thread) => !known.has(thread.id)).map((thread) => this.#remember(thread))], since);
+      });
     }
     for (const place of await sink.places()) {
       const parsed = this.#tryParse(place);
-      if (!parsed || !("channel" in parsed) || known.has(parsed.channel)) continue;
-      const channel = await rest.get(`/channels/${parsed.channel}`).then((found) => this.#remember(found as ApiChannel)).catch(() => undefined);
-      if (channel && (channel.type === DM || channel.type === GROUP_DM)) channels.push(channel);
+      if (!parsed || !("channel" in parsed) || places.has(parsed.channel)) continue;
+      await missed.read(place, async (since) => {
+        const channel = await this.#rest.get(`/channels/${parsed.channel}`).then((found) => this.#remember(found as ApiChannel)).catch((error: unknown) => {
+          if (error instanceof DiscordAPIError && (error.status === 403 || error.status === 404)) return undefined;
+          throw error;
+        });
+        if (channel?.guild_id && unlisted.has(channel.guild_id)) throw unlisted.get(channel.guild_id);
+        if (channel && (channel.type === DM || channel.type === GROUP_DM)) await this.#backfillChannels(sink, [channel], since);
+      });
     }
-    const placeOf = (channel: ApiChannel) => (THREADS.has(channel.type) && channel.parent_id ? channel.parent_id : undefined);
-    const places = new Set([...parents.map((parent) => parent.id), ...channels.map((channel) => placeOf(channel) ?? channel.id)]);
-    for (const place of places) catchUp.claim(place);
-    if (found) catchUp.finished(round);
-    if (stopping.aborted) return;
-    writeState(this.#stateFile, this.#state, 2);
-    let added = 0;
-    for (const channel of channels) {
-      const parent = placeOf(channel);
-      const start = catchUp.startOf(parent ?? channel.id);
-      if (stopping.aborted) return;
-      if (!start) continue;
-      try {
-        added += await this.#backfillChannel(sink, channel, start, parent);
-      } catch (error) {
-        if (stopping.aborted) return;
-        if (noAccess(error)) continue;
-        sink.log("backfill skipped a place", { channel: channel.id, error: String(error) });
-        failed.add(parent ?? channel.id);
-      }
-    }
-    if (stopping.aborted) return;
-    for (const place of places) if (!failed.has(place)) catchUp.done(place, round);
-    this.#save();
-    sink.log("backfill done", { messages: added });
+    for (const [guild, error] of unlisted) throw new Error(`the channels of server ${guild} could not be listed: ${discordError(error).message}`, { cause: error });
   }
 
-  async #backfillChannel(sink: ChannelSink, channel: ApiChannel, after: string, parent: string | undefined): Promise<number> {
-    if (!channel.last_message_id || BigInt(channel.last_message_id) <= BigInt(after)) return 0;
-    let added = 0;
+  async #backfillChannels(sink: ChannelSink, channels: ApiChannel[], since: number): Promise<void> {
+    const failures: unknown[] = [];
+    for (const channel of channels) {
+      if (!channel.last_message_id || timeOf(channel.last_message_id) < since) continue;
+      const parent = THREADS.has(channel.type) && channel.parent_id ? channel.parent_id : undefined;
+      await this.#backfillChannel(sink, channel.id, snowflakeAt(since), parent).catch((error: unknown) => {
+        if (!noAccess(error)) failures.push(error);
+      });
+    }
+    if (failures.length > 0) throw failures[0];
+  }
+
+  async #backfillChannel(sink: ChannelSink, channel: string, after: string, parent: string | undefined): Promise<void> {
     for (let cursor = after; ; ) {
-      const page = (await this.#rest.get(`/channels/${channel.id}/messages`, { query: new URLSearchParams({ after: cursor, limit: "100" }) })) as ApiMessage[];
+      const page = (await this.#rest.get(`/channels/${channel}/messages`, { query: new URLSearchParams({ after: cursor, limit: "100" }) })) as ApiMessage[];
       page.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
       for (const message of page) {
         await sink.receive(`history:${message.id}:${message.edited_timestamp ?? ""}`, { source: "history", message, ...(parent ? { parent } : {}) } satisfies Raw);
-        added++;
       }
-      if (page.length < 100) return added;
+      if (page.length < 100) return;
       cursor = page.at(-1)!.id;
     }
   }
@@ -994,27 +1006,39 @@ export class DiscordChannel implements ChannelAdapter {
     return refusal(outgoing(this.id, text));
   }
 
+  buttons(_to: Address, _text: string, choices: Choices): true | string {
+    return choices.length <= ROWS_MAX * BUTTONS_IN_ROW && choices.every((choice) => [...choice].length <= BUTTON_LABEL_MAX)
+      ? true
+      : `Discord shows at most ${ROWS_MAX * BUTTONS_IN_ROW} buttons of at most ${BUTTON_LABEL_MAX} characters`;
+  }
+
   /**
    * With a nonce and enforce_nonce, Discord returns the message the same author sent with that nonce in the past few
    * minutes instead of making a new one: https://docs.discord.com/developers/resources/message#create-message-json/form-params
    */
-  send(to: Address, text: string, sendId: string): Promise<SentMessage> {
-    return explained(this.#send(to, text, sendId));
+  send(to: Address, text: string, sendId: string, _line?: AutomaticLine, choices?: Choices): Promise<SentMessage> {
+    return explained(this.#send(to, text, sendId, choices));
   }
 
-  async #send(to: Address, text: string, sendId: string): Promise<SentMessage> {
+  async #send(to: Address, text: string, sendId: string, choices: Choices | undefined): Promise<SentMessage> {
     const content = outgoing(this.id, text);
     const refused = refusal(content);
-    if (refused) throw new Error(refused);
-    const target = await this.#target(to);
+    if (refused) throw new NotSent(refused);
+    const target = await beforePost(() => explained(this.#target(to)));
     await this.#sink?.sending(this.place(target.place));
-    const message = (await this.#rest.post(`/channels/${target.thread ?? target.place}/messages`, {
-      body: {
-        content,
-        nonce: createHash("sha256").update(sendId).digest("base64url").slice(0, 25),
-        enforce_nonce: true,
-        ...(target.reply ? { message_reference: { message_id: target.reply } } : {}),
-      },
+    const tries = { mayHaveGone: false };
+    const post = () =>
+      this.#rest.post(`/channels/${target.thread ?? target.place}/messages`, {
+        body: {
+          content,
+          nonce: createHash("sha256").update(sendId).digest("base64url").slice(0, 25),
+          enforce_nonce: true,
+          ...(target.reply ? { message_reference: { message_id: target.reply } } : {}),
+          ...(choices ? { components: choiceRows(choices) } : {}),
+        },
+      });
+    const message = (await posting.run(tries, () => explained(post())).catch((error: unknown) => {
+      throw (tries.mayHaveGone ? Unclear : NotSent).from(error);
     })) as ApiMessage;
     const raw: Raw = { source: "sent", sendId, message, ...(target.thread ? { parent: target.place } : {}) };
     return { message: this.#messageAt(target, message.id), place: this.place(target.place), raw };
@@ -1039,10 +1063,8 @@ export class DiscordChannel implements ChannelAdapter {
     await rest.post(`/channels/${channel}/typing`);
   }
 
-  /** A message's nonce comes only in its MESSAGE_CREATE event, not when it is fetched: https://github.com/discordjs/discord-api-types/blob/0.38.57/payloads/v10/message.ts#L125-L130 */
-  async findSent(_to: Address, _sendId: string, _since: number): Promise<SentMessage | undefined> {
-    return undefined;
-  }
+  /** Discord checks a nonce against "the past few minutes": https://docs.discord.com/developers/resources/message#create-message-json/form-params */
+  readonly repeatsDroppedFor = 2 * 60_000;
 
   async #target(to: Address, rest = this.#rest): Promise<{ place: string; thread?: string; reply?: string }> {
     const parsed = this.#parse(to);
@@ -1091,7 +1113,7 @@ export class DiscordChannel implements ChannelAdapter {
   async fetchFile(file: FileInfo, signal: AbortSignal): Promise<AsyncIterable<Uint8Array>> {
     const url = new URL(file.url ?? "");
     if (url.protocol !== "https:" || !CDN_HOSTS.has(url.hostname)) throw new Error(`not a Discord file URL: ${url.origin}`);
-    const response = await fetch(url, { signal });
+    const response = await download("Discord", url, 30_000, { signal });
     if (!response.ok || !response.body) throw new Error(`Discord answered ${response.status} ${response.statusText}`);
     return Readable.fromWeb(response.body as WebReadableStream<Uint8Array>);
   }
@@ -1112,9 +1134,19 @@ export class DiscordChannel implements ChannelAdapter {
       result = await this.#rest.request({ ...request, ...(query.size ? { query } : {}) });
     } else {
       const files = typeof file === "string" ? [{ name: basename(file), data: await readFile(expandHome(file)) }] : undefined;
-      const posted = verb === "POST" ? /^\/channels\/(\d+)\/messages$/.exec(request.fullRoute)?.[1] : undefined;
-      if (posted) await this.#sink?.sending(this.place((await this.#locate(posted).catch(() => ({ place: posted }))).place));
-      result = await this.#rest.request({ ...request, body, ...(files ? { files } : {}) });
+      const posts = verb === "POST" ? POSTS.exec(request.fullRoute) : null;
+      const posted = posts?.[1];
+      const asked = { ...request, body, ...(files ? { files } : {}) };
+      if (!posts) result = await this.#rest.request(asked);
+      else {
+        const rest = this.#postingRest;
+        if (!rest) throw new NotSent(`channel ${this.id} is not started`);
+        if (posted) await this.#sink?.sending(this.place((await this.#locate(posted).catch(() => ({ place: posted }))).place));
+        const tries = { mayHaveGone: false };
+        result = await posting.run(tries, () => explained(rest.request(asked))).catch((error: unknown) => {
+          throw (tries.mayHaveGone ? Unclear : NotSent).from(error);
+        });
+      }
     }
     return result instanceof ArrayBuffer ? null : result;
   }
@@ -1136,6 +1168,16 @@ function answeredComponents(d: any): unknown[] {
   };
   return d.message.components.map(mark);
 }
+
+function choiceRows(choices: Choices): unknown[] {
+  const buttons = choices.map((label, index) => ({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id: choiceId(index) }));
+  return Array.from({ length: Math.ceil(buttons.length / BUTTONS_IN_ROW) }, (_, row) => ({
+    type: ComponentType.ActionRow,
+    components: buttons.slice(row * BUTTONS_IN_ROW, (row + 1) * BUTTONS_IN_ROW),
+  }));
+}
+
+const withoutLists = (d: Record<string, unknown>) => Object.fromEntries(Object.entries(d).filter(([, value]) => !Array.isArray(value)));
 
 function stored(raw: Raw): Raw {
   if (raw.source !== "gateway" || !raw.form?.modal) return raw;
@@ -1168,6 +1210,28 @@ function discordError(error: unknown): Error {
   }
   return error instanceof Error ? error : new Error(String(error));
 }
+
+const posting = new AsyncLocalStorage<{ mayHaveGone: boolean }>();
+
+/**
+ * The routes that post a message or start a thread: https://docs.discord.com/developers/resources/message#create-message
+ * https://docs.discord.com/developers/resources/channel#start-thread-without-message https://docs.discord.com/developers/resources/channel#start-thread-in-forum-or-media-channel
+ * https://docs.discord.com/developers/resources/webhook#execute-webhook
+ */
+const POSTS = /^\/(?:channels\/(\d+)\/messages|channels\/\d+\/threads|webhooks\/\d+\/[^/]+(?:\/slack|\/github)?)$/;
+
+/** @discordjs/rest tries again after a timeout, a reset connection or a 5xx, and throws only the last failure: https://github.com/discordjs/discord.js/blob/%40discordjs/rest%402.6.3/packages/rest/src/lib/handlers/Shared.ts */
+const watchedRequest: typeof DefaultRestOptions.makeRequest = async (url, init) => {
+  const tries = posting.getStore();
+  try {
+    const response = await DefaultRestOptions.makeRequest(url, init);
+    if (tries && (response.status < 400 || response.status >= 500)) tries.mayHaveGone = true;
+    return response;
+  } catch (error) {
+    if (tries && !notConnected(error)) tries.mayHaveGone = true;
+    throw error;
+  }
+};
 
 async function explained<T>(work: Promise<T>): Promise<T> {
   try {
@@ -1262,11 +1326,7 @@ function noAccess(error: unknown): boolean {
   return error instanceof DiscordAPIError && error.status === 403;
 }
 
-function readState(file: string): CatchUpRecord<string> {
-  try {
-    return readCatchUp(JSON.parse(readFileSync(file, "utf8")) as Partial<CatchUpRecord<string>>);
-  } catch {
-    return { recovering: {} };
-  }
+function noneWithoutAccess(error: unknown): ApiChannel[] {
+  if (noAccess(error)) return [];
+  throw error;
 }
-

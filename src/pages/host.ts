@@ -2,12 +2,15 @@ import { createServer, type Server } from "node:http";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ChannelHttp, ChannelRequest, ChannelResponse } from "../core/channel.ts";
+import { privateAddress } from "../core/proxy.ts";
 import type { Print } from "../gateway/config.ts";
 import { StoppedChats } from "./chat.ts";
 import { StoppedLinks } from "./stopped.ts";
 import type { DesktopGeometry } from "./displays.ts";
 import { ensureCloudflared } from "./cloudflared.ts";
+import { answerDue, type Download, StillDownloading } from "../core/download.ts";
 import { readSettings, writeSetting } from "./settings.ts";
+import type { PageServerStatus, Via } from "./status.ts";
 import { PageRequests } from "./server.ts";
 import { listBots, nameOf } from "../bot/new-bot.ts";
 import type { Language } from "../core/language.ts";
@@ -20,15 +23,13 @@ const KIT_DIR = fileURLToPath(new URL("../../kit/", import.meta.url));
 const RETRY_MS = 30_000;
 const DAY_MS = 86_400_000;
 
-export type Via = "public-url" | "quick-tunnel" | "local" | "lan";
-
+interface Address {
+  readonly base?: string;
+  readonly via: Via;
+  readonly unconfirmed?: true;
+}
 
 export const lanTimes = { checkMs: 60_000 };
-
-/** https://www.rfc-editor.org/rfc/rfc1918 https://www.rfc-editor.org/rfc/rfc3927 https://www.rfc-editor.org/rfc/rfc4193 */
-export function privateAddress(ip: string): boolean {
-  return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(ip) || /^f[cd][0-9a-f]{2}:/i.test(ip);
-}
 
 export function lanAddress(interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces()): string | undefined {
   const addresses = Object.values(interfaces)
@@ -41,20 +42,24 @@ export function lanAddress(interfaces: ReturnType<typeof networkInterfaces> = ne
 
 const urlHost = (ip: string) => (ip.includes(":") ? `[${ip}]` : ip);
 
-export class NoAddress extends Error {
+class NoAddress extends Error {
   readonly controlCode = "address";
 }
 
-export const QUICK_TUNNEL_STARTING = "Starting a Cloudflare Quick Tunnel for the link: this takes up to a minute.";
+export const QUICK_TUNNEL_STARTING = "Starting a Cloudflare Quick Tunnel for the link: this takes up to a minute. The first time, Pots also downloads the program for it (20 to 55 MB).";
 
 export const QUICK_TUNNEL_NOTE =
   "This link goes through a Cloudflare Quick Tunnel: its address changes when Pots restarts, Cloudflare can see the page's content, and Cloudflare says Quick Tunnels are for testing and development.";
-export const QUICK_TUNNEL_SECRET_NOTE =
+const QUICK_TUNNEL_SECRET_NOTE =
   "This link goes through a Cloudflare Quick Tunnel: its address changes when Pots restarts, Cloudflare can see what is typed on the page, and Cloudflare says Quick Tunnels are for testing and development.";
 export const QUICK_TUNNEL_LOGIN_NOTE =
   "This link goes through a Cloudflare Quick Tunnel: its address changes when Pots restarts, and Cloudflare can see what the page shows and what is typed on it. A device code is safe there. A copy code or a pasted address is not: Cloudflare sees it and the sign-in link, which can be enough to finish the sign-in (Anthropic's sign-in link holds its PKCE verifier). An API key typed on the page is seen as on the password page. Cloudflare says Quick Tunnels are for testing and development.";
-export const QUICK_TUNNEL_DESKTOP_NOTE =
+const QUICK_TUNNEL_DESKTOP_NOTE =
   "This link goes through a Cloudflare Quick Tunnel: its address changes when Pots restarts, Cloudflare can see your screen and every key typed on the page, and Cloudflare says Quick Tunnels are for testing and development.";
+
+export const UNCONFIRMED_NOTE = "This link may take a few minutes to open, so wait and try again if it does not open.";
+
+const tunnelNote = ({ via, unconfirmed }: Address, note: string) => (via === "quick-tunnel" ? { note: unconfirmed ? `${UNCONFIRMED_NOTE} ${note}` : note } : {});
 
 export interface PageHostOptions {
   readonly home: string;
@@ -62,20 +67,11 @@ export interface PageHostOptions {
   readonly binDir: string;
   readonly print: Print;
   readonly kitDir?: string;
-  readonly cloudflared?: () => Promise<readonly string[]>;
-  readonly tunnel?: Pick<TunnelOptions, "backoff" | "startTimeoutMs" | "ready">;
+  readonly cloudflared?: TunnelOptions["program"];
+  readonly tunnel?: Pick<TunnelOptions, "backoff" | "downloadWaitMs" | "startTimeoutMs" | "ready">;
   readonly botsDir?: string;
   readonly secretsDir?: string;
   readonly lanAddress?: () => string | undefined;
-}
-
-export interface PageServerStatus {
-  port?: number;
-  listening: boolean;
-  problem?: string;
-  via?: Via;
-  address?: string;
-  tunnel?: ReturnType<QuickTunnel["status"]>;
 }
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
@@ -91,7 +87,7 @@ export class PageHost {
   #retry: ReturnType<typeof setInterval> | undefined;
   #tunnel: QuickTunnel | undefined;
   #setup: SetupLinks | undefined;
-  #lan: { server: Server; ip: string } | undefined;
+  readonly #lan = new Map<string, Server>();
   #lanOpening: Promise<string> | undefined;
   #lanCheck: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
@@ -253,7 +249,7 @@ export class PageHost {
     return origins;
   }
 
-  async #address(start: boolean): Promise<{ base?: string; via: Via }> {
+  async #address(start: boolean, due?: AbortSignal): Promise<Address> {
     const settings = readSettings(this.#options.settingsFile);
     if (settings.publicUrl) {
       if (this.#tunnel) {
@@ -270,25 +266,28 @@ export class PageHost {
     this.#tunnel ??= new QuickTunnel({
       target: `http://127.0.0.1:${this.#port}`,
       home: this.#options.home,
-      program: this.#options.cloudflared ?? (async () => [await ensureCloudflared(this.#options.binDir, { print: this.#options.print })]),
+      program: this.#options.cloudflared ?? (async (get) => [await ensureCloudflared(this.#options.binDir, { print: this.#options.print, ...get })]),
       print: this.#options.print,
       ...this.#options.tunnel,
     });
-    return { base: await this.#tunnel.ensure(), via: "quick-tunnel" };
+    const tunnel = this.#tunnel;
+    return { base: await tunnel.ensure(due), via: "quick-tunnel", ...(tunnel.showRetryNote ? { unconfirmed: true } : {}) };
   }
 
-  async #base(input: { local: boolean; lan?: boolean }): Promise<{ base?: string; via: Via }> {
+  async #base(input: { local: boolean; lan?: boolean }): Promise<Address> {
     if (input.local) return { base: `http://127.0.0.1:${this.#port}`, via: "local" };
     if (input.lan) return { base: `http://${urlHost(await this.#openLan())}:${this.#port}`, via: "lan" };
     try {
       return await this.#address(true);
     } catch (error) {
+      if (error instanceof StillDownloading) throw error;
       throw new NoAddress(error instanceof Error ? error.message : String(error));
     }
   }
 
   #openLan(): Promise<string> {
-    if (this.#lan) return Promise.resolve(this.#lan.ip);
+    const ip = this.#lanAddress();
+    if (ip && this.#lan.has(ip)) return Promise.resolve(ip);
     this.#lanOpening ??= this.#listenLan().finally(() => (this.#lanOpening = undefined));
     return this.#lanOpening;
   }
@@ -304,33 +303,33 @@ export class PageHost {
       server.once("error", reject);
       server.listen(this.#port, ip, () => resolve());
     });
-    this.#lan = { server, ip };
+    this.#lan.set(ip, server);
     this.#options.print("page server listens on the local network", { ip, port: this.#port });
     return ip;
   }
 
   async #syncLan(): Promise<void> {
     const live = (await this.#setup?.lanLive().catch(() => true)) || (await Promise.all([...this.#bots.values()].map((bot) => bot.chat.lanLive().catch(() => true)))).some(Boolean);
-    if (live && !this.#lan && this.#server && !this.#stopped) {
+    if (live && !this.#lan.size && this.#server && !this.#stopped) {
       await this.#openLan().catch((error: unknown) => this.#options.print("page server cannot listen on the local network", { error: error instanceof Error ? error.message : String(error) }));
-    } else if (!live && this.#lan) await this.#closeLan();
+    } else if (!live && this.#lan.size) await this.#closeLan();
   }
 
   async #closeLan(): Promise<void> {
-    const lan = this.#lan;
-    if (!lan) return;
-    this.#lan = undefined;
-    lan.server.closeAllConnections();
-    await new Promise<void>((resolve) => lan.server.close(() => resolve()));
+    const servers = [...this.#lan.values()];
+    if (!servers.length) return;
+    this.#lan.clear();
+    for (const server of servers) server.closeAllConnections();
+    await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     this.#options.print("page server stopped listening on the local network");
   }
 
-  addresses(): { via: "public-url" | "quick-tunnel"; address?: string; lan?: string } {
+  addresses(): { via: "public-url" | "quick-tunnel"; address?: string; lan?: string; download?: Download } {
     const settings = readSettings(this.#options.settingsFile);
     const lan = this.#lanAddress();
     const tail = lan ? { lan } : {};
     if (settings.publicUrl) return { via: "public-url", address: settings.publicUrl, ...tail };
-    return { via: "quick-tunnel", ...(this.#tunnel?.address ? { address: this.#tunnel.address } : {}), ...tail };
+    return { via: "quick-tunnel", ...(this.#tunnel?.address ? { address: this.#tunnel.address } : {}), ...(this.#tunnel?.download ? { download: this.#tunnel.download } : {}), ...tail };
   }
 
   #lanAddress(): string | undefined {
@@ -344,14 +343,14 @@ export class PageHost {
   async link(bot: BotPages, page: string, person?: string): Promise<{ link: string; url: string; via: Via; note?: string }> {
     this.#ready();
     const made = await bot.createLink(page, person);
-    let address: { base?: string; via: Via };
+    let address: Address;
     try {
       address = await this.#address(true);
     } catch (error) {
       await bot.revoke(made.id);
       throw error;
     }
-    return { link: made.id, url: `${address.base}/p/${made.token}/`, via: address.via, ...(address.via === "quick-tunnel" ? { note: QUICK_TUNNEL_NOTE } : {}) };
+    return { link: made.id, url: `${address.base}/p/${made.token}/`, via: address.via, ...tunnelNote(address, QUICK_TUNNEL_NOTE) };
   }
 
   async secret(
@@ -360,7 +359,7 @@ export class PageHost {
   ): Promise<{ link: string; url: string; expires: string; via: Via; note?: string }> {
     this.#ready();
     const made = await bot.createSecretLink(input);
-    let address: { base?: string; via: Via };
+    let address: Address;
     try {
       address = await this.#address(true);
     } catch (error) {
@@ -372,7 +371,7 @@ export class PageHost {
       url: `${address.base}/s/${made.token}`,
       expires: new Date(made.expiresAt).toISOString(),
       via: address.via,
-      ...(address.via === "quick-tunnel" ? { note: QUICK_TUNNEL_SECRET_NOTE } : {}),
+      ...tunnelNote(address, QUICK_TUNNEL_SECRET_NOTE),
     };
   }
 
@@ -381,10 +380,11 @@ export class PageHost {
     input: { text: string; input?: string; area?: string; minutes?: number; person?: string },
   ): Promise<DesktopGeometry & { link: string; url: string; expires: string; via: Via; note?: string }> {
     this.#ready();
-    const made = await bot.desktop.create(input);
-    let address: { base?: string; via: Via };
+    const due = answerDue();
+    const made = await bot.desktop.create(input, due);
+    let address: Address;
     try {
-      address = await this.#address(true);
+      address = await this.#address(true, due);
     } catch (error) {
       await bot.revoke(made.id);
       throw error;
@@ -396,14 +396,14 @@ export class PageHost {
       displays: made.displays,
       expires: new Date(made.expiresAt).toISOString(),
       via: address.via,
-      ...(address.via === "quick-tunnel" ? { note: QUICK_TUNNEL_DESKTOP_NOTE } : {}),
+      ...tunnelNote(address, QUICK_TUNNEL_DESKTOP_NOTE),
     };
   }
 
   async login(bot: BotPages, input: { provider?: string; text?: string; person?: string }): Promise<{ link: string; url: string; expires: string; via: Via; note?: string }> {
     this.#ready();
     const made = await bot.login.create(input);
-    let address: { base?: string; via: Via };
+    let address: Address;
     try {
       address = await this.#address(true);
     } catch (error) {
@@ -415,16 +415,16 @@ export class PageHost {
       url: `${address.base}/g/${made.token}/`,
       expires: new Date(made.expiresAt).toISOString(),
       via: address.via,
-      ...(address.via === "quick-tunnel" ? { note: QUICK_TUNNEL_LOGIN_NOTE } : {}),
+      ...tunnelNote(address, QUICK_TUNNEL_LOGIN_NOTE),
     };
   }
 
-  async setupLink(input: { local: boolean; lan?: boolean; language: Language; person: string }): Promise<{ link: string; url: string; expires: string; via: Via }> {
+  async setupLink(input: { local: boolean; lan?: boolean; language: Language; person: string }): Promise<{ link: string; url: string; expires: string; via: Via; unconfirmed?: true }> {
     this.#ready();
     const setup = this.#setup;
     if (!setup) throw new Error("this gateway has no setup links");
     const made = await setup.create(input);
-    let address: { base?: string; via: Via };
+    let address: Address;
     try {
       address = await this.#base(input);
     } catch (error) {
@@ -436,13 +436,14 @@ export class PageHost {
       url: `${address.base}/i/${made.token}/`,
       expires: new Date(made.expiresAt).toISOString(),
       via: address.via,
+      ...(address.unconfirmed ? { unconfirmed: true } : {}),
     };
   }
 
-  async chat(bot: BotPages, input: { local: boolean; lan?: boolean; person?: string }): Promise<{ link: string; url: string; expires: string; via: Via }> {
+  async chat(bot: BotPages, input: { local: boolean; lan?: boolean; person?: string }): Promise<{ link: string; url: string; expires: string; via: Via; unconfirmed?: true }> {
     this.#ready();
     const made = await bot.chat.create({ local: input.local, lan: input.lan === true, ...(input.person ? { person: input.person } : {}) });
-    let address: { base?: string; via: Via };
+    let address: Address;
     try {
       address = await this.#base(input);
     } catch (error) {
@@ -454,6 +455,7 @@ export class PageHost {
       url: `${address.base}/c/${made.token}/`,
       expires: new Date(made.expiresAt).toISOString(),
       via: address.via,
+      ...(address.unconfirmed ? { unconfirmed: true } : {}),
     };
   }
 
@@ -472,7 +474,7 @@ export class PageHost {
 
   async list(bot: BotPages): Promise<unknown> {
     const listing = await bot.list();
-    let address: { base?: string; via: Via } = { via: "quick-tunnel" };
+    let address: Address = { via: "quick-tunnel" };
     let problem: string | undefined;
     try {
       address = await this.#address(false);
@@ -480,8 +482,10 @@ export class PageHost {
       problem = error instanceof Error ? error.message : String(error);
     }
     const url = (path: string) => (address.base ? `${address.base}${path}` : null);
+    const lans = [...this.#lan.keys()];
+    const lan = lans.find((ip) => ip === this.#lanAddress()) ?? lans.at(-1);
     const scoped = (scope: Scope, path: string) =>
-      scope === "local" ? (this.#port === undefined ? null : `http://127.0.0.1:${this.#port}${path}`) : scope === "lan" ? (this.#lan ? `http://${urlHost(this.#lan.ip)}:${this.#port}${path}` : null) : url(path);
+      scope === "local" ? (this.#port === undefined ? null : `http://127.0.0.1:${this.#port}${path}`) : scope === "lan" ? (lan ? `http://${urlHost(lan)}:${this.#port}${path}` : null) : url(path);
     return {
       via: address.via,
       address: address.base ?? null,
@@ -566,14 +570,4 @@ export class PageHost {
       ...(this.#tunnel ? { tunnel: this.#tunnel.status() } : {}),
     };
   }
-}
-
-export function describePageServer(status: PageServerStatus | undefined, keptPort: number | undefined): string {
-  if (!status) return `pages: not running${keptPort === undefined ? "" : ` (port ${keptPort})`}`;
-  if (!status.listening) return `pages: not served: ${status.problem ?? "starting"}`;
-  const port = `port ${status.port}`;
-  if (status.problem) return `pages: ${port}; ${status.problem}`;
-  if (status.address) return `pages: ${port}, ${status.address} (${status.via})`;
-  const tunnel = status.tunnel?.error ? `; ${status.tunnel.error}` : "";
-  return `pages: ${port}, no public address yet (quick-tunnel: it starts at the first pots page link${tunnel})`;
 }

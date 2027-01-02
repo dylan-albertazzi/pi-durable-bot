@@ -5,6 +5,7 @@ import { CredentialSynchronizationError, type ModelRuntime } from "@earendil-wor
 import { ADD_AGY, aiChoices, literalKey } from "../agent/ai-choices.ts";
 import { KeyRefused, piFeatureOff, tryingKeys } from "../agent/models.ts";
 import type { Language } from "../core/language.ts";
+import { noConnection } from "../core/proxy.ts";
 import { safeReason } from "../core/safe-reason.ts";
 import { addMissingColumns, type Sql } from "../core/sql.ts";
 import { formatTime } from "../core/time.ts";
@@ -118,6 +119,7 @@ export type Outcome =
       readonly said?: readonly Said[];
       readonly model?: string;
       readonly modelProblem?: string;
+      readonly noConnection?: boolean;
       readonly judge?: string;
       readonly judgeProblem?: string;
       readonly models: number;
@@ -131,6 +133,7 @@ export type Outcome =
       readonly cancelled: boolean;
       readonly superseded?: boolean;
       readonly refused?: boolean;
+      readonly noConnection?: boolean;
       readonly error: string;
     };
 
@@ -156,7 +159,6 @@ export interface LoginView {
   readonly expiresAt: number;
   readonly startedAt: number | null;
   readonly mine: boolean;
-  readonly madeFor: string | null;
   readonly signedIn: number;
   readonly scope: Scope;
 }
@@ -378,7 +380,6 @@ export class BotLogins {
       expiresAt: row.expires_at,
       startedAt: row.started_at,
       mine: this.#mine(row, secret),
-      madeFor: row.made_for,
       scope: scopeOf(row),
     };
   }
@@ -562,7 +563,7 @@ export class BotLogins {
     for (const waiter of [...live.waiters]) waiter();
   }
 
-  #ask(live: Live, login: Running, shown: Question, signals: readonly AbortSignal[], literal = false): Promise<string> {
+  #ask(live: Live, login: Running, shown: Question, signals: readonly AbortSignal[]): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       waitsForPerson(this.#models(), login);
       const aborted = signals.find((signal) => signal.aborted);
@@ -577,7 +578,7 @@ export class BotLogins {
       for (const signal of signals) signal.addEventListener("abort", withdraw(signal), { once: true });
       const answer = (value: string) => {
         if (shown.type === "secret" || shown.type === "manual_code") login.typed.push(value);
-        resolve(literal ? literalKey(value) : value);
+        resolve(value);
       };
       login.question = { ...shown, resolve: answer, reject } as NonNullable<Running["question"]>;
       this.#bump(live);
@@ -595,8 +596,7 @@ export class BotLogins {
           if (shaped.options.length === 0) throw new Error(`${shaped.hidden.join(", ")} must be set up on the computer itself, not from a page.`);
           return this.#ask(live, login, { id, type: "select", message: clip(prompt.message), options: shaped.options, hidden: shaped.hidden }, signals);
         }
-        const literal = login.way === "api_key" && prompt.type === "secret";
-        return this.#ask(live, login, { id, type: prompt.type, message: clip(prompt.message), ...(prompt.placeholder ? { placeholder: clip(prompt.placeholder) } : {}) }, signals, literal);
+        return this.#ask(live, login, { id, type: prompt.type, message: clip(prompt.message), ...(prompt.placeholder ? { placeholder: clip(prompt.placeholder) } : {}) }, signals);
       },
       notify: (event: AuthEvent) => {
         const shown = showEvent(event, this.#clock());
@@ -640,7 +640,7 @@ export class BotLogins {
       await this.#checkReplaces(live, login);
       const before = await this.#storedLogin(login.provider);
       const deviceId = this.#options.deviceId ? await this.#options.deviceId() : undefined;
-      const interaction = login.way === "api_key" ? tryingKeys(models, login.provider, this.#interaction(live, login), await this.#defaultModel(login.provider), (model) => this.#trying(live, login, model)) : this.#interaction(live, login);
+      const interaction = login.way === "api_key" ? storedLiterally(tryingKeys(models, login.provider, this.#interaction(live, login), await this.#defaultModel(login.provider), (model) => this.#trying(live, login, model))) : this.#interaction(live, login);
       try {
         await models.login(login.provider, login.way, interaction, deviceId ? { getDeviceId: () => deviceId } : {});
       } catch (error) {
@@ -656,7 +656,7 @@ export class BotLogins {
       const refusedKey = error instanceof KeyRefused && !login.stopped;
       const reason =
         login.stopped === "cancelled" ? "Cancelled." : superseded ? `A sign-in to ${login.name} that began later, on another link, took its place.` : safeReason(error, login.typed, "the sign-in failed");
-      failure = { ok: false, provider: login.provider, name: login.name, ...(login.icon ? { icon: login.icon } : {}), way: login.way, cancelled: login.stopped === "cancelled", ...(superseded ? { superseded } : {}), ...(refusedKey ? { refused: true } : {}), error: clip(reason) };
+      failure = { ok: false, provider: login.provider, name: login.name, ...(login.icon ? { icon: login.icon } : {}), way: login.way, cancelled: login.stopped === "cancelled", ...(superseded ? { superseded } : {}), ...(refusedKey ? { refused: true } : {}), ...(!login.stopped && noConnection(error) ? { noConnection: true } : {}), error: clip(reason) };
     } finally {
       end?.();
       contenders.splice(contenders.indexOf(login), 1);
@@ -709,7 +709,7 @@ export class BotLogins {
       const tried = chat.find((model) => model.id === preferred) ?? chat[0]!;
       const name = `${tried.provider}/${tried.id}`;
       const problem = this.#options.tryModel ? await this.#options.tryModel(models, name) : undefined;
-      return { ...base, model: name, models: chat.length, ...(problem ? { modelProblem: problem } : {}) };
+      return { ...base, model: name, models: chat.length, ...(problem ? { modelProblem: problem } : {}), ...(problem && noConnection(problem, tried.baseUrl) ? { noConnection: true } : {}) };
     }
     const judges = await models.getAvailableOfType("classifier", base.provider);
     if (judges.length > 0) {
@@ -871,6 +871,16 @@ function noteText(row: LinkRow, outcome: Extract<Outcome, { ok: true }>, listed:
     listed && chat.length === 0 && judges.length === 0 ? "pi lists no model or judge for this login." : "",
   ];
   return parts.filter(Boolean).join(" ");
+}
+
+function storedLiterally(interaction: AuthInteraction): AuthInteraction {
+  return {
+    ...interaction,
+    prompt: async (prompt) => {
+      const answer = await interaction.prompt(prompt);
+      return prompt.type === "secret" ? literalKey(answer) : answer;
+    },
+  };
 }
 
 function abortError(signal: AbortSignal): Error {

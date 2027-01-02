@@ -3,8 +3,9 @@ import { join } from "node:path";
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import { ADD_AGY, addLocalModel, aiChoices, type AIChoices, LOCAL_SERVERS, localProblem, serverModels } from "../agent/ai-choices.ts";
 import { modelRef } from "../agent/models.ts";
-import { createBot, firstWake, idFor, listBots } from "../bot/new-bot.ts";
+import { createBot, firstWake, idFor, listBots, nameProblem } from "../bot/new-bot.ts";
 import type { Language } from "../core/language.ts";
+import { noConnection } from "../core/proxy.ts";
 import { safeReason } from "../core/safe-reason.ts";
 import { addMissingColumns, type Sql } from "../core/sql.ts";
 import type { Print } from "../gateway/config.ts";
@@ -18,8 +19,6 @@ export const SETUP_COOKIE = "pots_setup";
 export const SETUP_OWNER = "~setup";
 export const setupPaths = (home: string) => ({ dir: join(home, "setup"), db: join(home, "setup", "setup.sqlite") });
 export const setupTimes = { waitMs: 20_000 };
-
-const MAX_NAME = 80;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS setup_links (
@@ -110,13 +109,6 @@ export interface SetupOptions {
 }
 
 const chatToken = (path: string | null) => (path ? /\/c\/([A-Za-z0-9_-]+)\/$/.exec(path)?.[1] : undefined);
-
-function nameProblem(name: string): string | undefined {
-  if (!name) return "Give it a name.";
-  if (name.length > MAX_NAME) return `The name is longer than ${MAX_NAME} characters.`;
-  if (/[\u0000-\u001f\u007f]/.test(name)) return "The name must be on one line.";
-  return undefined;
-}
 
 export class SetupLinks {
   readonly #options: SetupOptions;
@@ -353,13 +345,13 @@ export class SetupLinks {
     await this.#sql.run("UPDATE setup_links SET model_ok = ?, model_reason = ? WHERE id = ? AND model = ?", reason ? 0 : 1, reason ?? null, row.id, ref);
     this.#bump(row.id);
     this.#options.print(reason ? "setup page: the model did not answer" : "setup page: the model answered", { link: this.#links.id(row), model: ref });
-    return reason ? refused(502, "failed", reason) : { ok: true, model: ref, name };
+    return reason ? refused(502, noConnection(reason, found?.baseUrl) ? "no-connection" : "failed", reason) : { ok: true, model: ref, name };
   }
 
   async local(
     token: string,
     secret: string | undefined,
-    input: { server: unknown; baseUrl: unknown; apiKey?: unknown; model?: unknown; contextWindow?: unknown; replace?: unknown },
+    input: { server: unknown; baseUrl: unknown; apiKey?: unknown; model?: unknown },
   ): Promise<Answer<{ models: { id: string; name: string }[] } | { model: string; name: string }>> {
     const server = LOCAL_SERVERS.find((item) => item.provider === input.server);
     if (!server) return refused(400, "invalid", `"server" must be one of ${LOCAL_SERVERS.map((item) => item.provider).join(", ")}.`);
@@ -367,8 +359,7 @@ export class SetupLinks {
     const baseUrl = text(input.baseUrl);
     const apiKey = text(input.apiKey);
     const modelId = text(input.model);
-    const contextWindow = input.contextWindow === undefined ? undefined : Number(input.contextWindow);
-    const problem = localProblem({ baseUrl, apiKey, ...(modelId ? { modelId, ...(contextWindow !== undefined ? { contextWindow } : {}) } : {}) });
+    const problem = localProblem({ baseUrl, apiKey, ...(modelId ? { modelId } : {}) });
     if (problem) return refused(400, "invalid", problem);
     return this.#act(token, secret, async (own) => {
       if (!modelId) {
@@ -380,7 +371,7 @@ export class SetupLinks {
       }
       let added: Awaited<ReturnType<typeof addLocalModel>>;
       try {
-        added = await addLocalModel(this.#models(), { provider: server.provider, baseUrl, apiKey, modelId, ...(contextWindow !== undefined ? { contextWindow } : {}), replace: input.replace === true });
+        added = await addLocalModel(this.#models(), { provider: server.provider, baseUrl, apiKey, modelId });
       } catch (error) {
         return refused(400, "invalid", safeReason(error, [apiKey]));
       }

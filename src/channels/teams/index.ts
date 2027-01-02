@@ -11,6 +11,7 @@ import type { InvokeResponse } from "@microsoft/teams.api";
 import { convertEmojiPlaceholders } from "chat";
 import type {
   Address,
+  AutomaticLine,
   ChannelAdapter,
   ChannelConfig,
   ChannelEnv,
@@ -19,17 +20,23 @@ import type {
   ChannelSink,
   FileInfo,
   Happening,
+  MissedMessages,
   PersonInfo,
   PlaceInfo,
   PlaceKind,
+  SavedStarts,
   SentMessage,
   WorkingSign,
 } from "../../core/channel.ts";
-import { nestedOf } from "../../core/channel.ts";
+import { beforePost, nestedOf, NotSent, Unclear } from "../../core/channel.ts";
+import { type Choices, choiceId } from "../../core/choices.ts";
 import { expandHome, readSecrets, writeState } from "../../core/env-file.ts";
-import { CatchUp, type CatchUpRecord, readCatchUp } from "../catch-up.ts";
 import { onceId } from "../../core/forms.ts";
 import { linkBareUrls } from "../markdown.ts";
+import { savedStarts } from "../saved-starts.ts";
+import { NoAnswer, noAnswer } from "../../core/not-connected.ts";
+import { download } from "../../core/request.ts";
+import { ask } from "../ask.ts";
 import { quietLogger, RouteAdapter, type SocketConnection, type SocketHandlers, TeamsApp, useSocketConnections } from "./sdk.ts";
 
 type Raw =
@@ -91,7 +98,7 @@ interface Conversation {
   chat?: string;
 }
 
-interface State extends CatchUpRecord<number> {
+interface State {
   conversations: Record<string, Conversation>;
   people: Record<string, { id?: string; name?: string }>;
   dms: Record<string, string>;
@@ -121,6 +128,9 @@ export interface TeamsOptions {
 }
 
 const MAX_BYTES = 28_000;
+/** An Adaptive Card shows up to six actions; Teams puts more in an overflow menu (https://learn.microsoft.com/microsoftteams/platform/task-modules-and-cards/cards/cards-format#adaptive-cards-overflow-menu). */
+const MAX_BUTTONS = 6;
+const ADAPTIVE_CARD = "application/vnd.microsoft.card.adaptive";
 const DEFAULT_SERVICE_URL = "https://smba.trafficmanager.net/teams";
 const GRAPH = "https://graph.microsoft.com/v1.0";
 /** The statuses Teams says to retry with backoff (https://learn.microsoft.com/microsoftteams/platform/bots/build-conversational-capability#status-codes-retry-guidance). */
@@ -132,6 +142,8 @@ const PLAYGROUND_PORT = 3978;
 const PLAYGROUND_PATH = "/api/messages";
 const MAX_PLAYGROUND_BODY = 1024 * 1024;
 const SKIPPED = new Set(["typing"]);
+/** https://learn.microsoft.com/microsoftteams/platform/bots/build-conversational-capability#receive-a-read-receipt */
+const READ_RECEIPT = "application/vnd.microsoft.readReceipt";
 /** Teams reaction IDs, some of them "<code point>_<name>" (https://learn.microsoft.com/microsoftteams/platform/agents-in-teams/teams-reactions-reference). */
 const REACTIONS: Record<string, string> = {
   "👍": "like",
@@ -201,7 +213,6 @@ export class TeamsChannel implements ChannelAdapter {
   readonly #graph: string;
   readonly #stateFile: string;
   readonly #state: State;
-  readonly #catchUp: CatchUp<number>;
   #app?: TeamsApp;
   #sink?: ChannelSink;
   #route?: { path: string; close(): void };
@@ -210,10 +221,7 @@ export class TeamsChannel implements ChannelAdapter {
   #tenantId?: string;
   #botId?: string;
   #storing: Promise<unknown> = Promise.resolve();
-  #refilling: Promise<void> = Promise.resolve();
-  readonly #backfills = new Set<Promise<unknown>>();
   #stopping = new AbortController();
-  readonly #droppedAt = new Map<string, number>();
   readonly #tokens = new Map<"bot" | "graph", { work: Promise<string | undefined>; started: number }>();
 
   constructor(id: string, options: TeamsOptions, env: ChannelEnv, endpoints: TeamsEndpoints = {}) {
@@ -224,7 +232,6 @@ export class TeamsChannel implements ChannelAdapter {
     this.#graph = endpoints.graph ?? GRAPH;
     this.#stateFile = join(env.botDir, "channels", options.playground ? `${id}.playground.json` : `${id}.json`);
     this.#state = readState(this.#stateFile);
-    this.#catchUp = new CatchUp(this.#state, (a, b) => a < b);
   }
 
   get me(): PersonInfo | undefined {
@@ -242,27 +249,12 @@ export class TeamsChannel implements ChannelAdapter {
   async start(sink: ChannelSink): Promise<void> {
     const { mode, playground } = this.#options;
     if (playground && this.#options.secrets) throw new Error(`channel ${this.id}: playground mode takes no secrets`);
-    this.#stopping = new AbortController();
-    this.#droppedAt.clear();
+    const stopping = (this.#stopping = new AbortController()).signal;
     const secrets = this.#options.secrets ? readSecrets(this.#options.secrets, SECRET_KEYS) : undefined;
     this.#clientId = secrets?.CLIENT_ID;
     this.#tenantId = secrets?.TENANT_ID;
     if (this.#clientId) this.#botId = `28:${this.#clientId}`;
     this.#sink = sink;
-    const lastAlive = sink.lastAlive();
-    if (lastAlive !== undefined && !playground) {
-      const newest: [string, number][] = [];
-      for (const place of await sink.places()) {
-        const parsed = this.#tryParse(place);
-        if (!parsed || !("conversation" in parsed) || placeKind(parsed.conversation, this.#state.conversations[parsed.conversation]?.type) === "dm") continue;
-        const last = await sink.newestMessage(place);
-        const message = last ? this.#tryParse(last) : undefined;
-        const at = message && "message" in message ? messageTime(message.message) : undefined;
-        if (at !== undefined) newest.push([parsed.conversation, at]);
-      }
-      this.#catchUp.missed(lastAlive, newest);
-      writeState(this.#stateFile, this.#state, 2);
-    }
     const app = new TeamsApp((activity) => this.#receive(sink, activity), {
       // Given a client secret, the SDK uses it and not the token (https://github.com/microsoft/teams.ts/blob/v2.2.2/packages/apps/src/token-manager.ts#L268-L275).
       ...(secrets ? { clientId: secrets.CLIENT_ID, tenantId: secrets.TENANT_ID, ...(this.#endpoints.token ? { token: this.#endpoints.token } : { clientSecret: secrets.CLIENT_SECRET }) } : {}),
@@ -273,24 +265,28 @@ export class TeamsChannel implements ChannelAdapter {
     this.#app = app;
     if (mode === "socket") {
       if (this.#endpoints.socket) useSocketConnections(app, this.#endpoints.socket);
+      const down = new Set<string>();
       app.socketMode?.events.on("disconnected", ({ geo, error, terminal }) => {
-        if (!this.#droppedAt.has(geo)) this.#droppedAt.set(geo, Date.now());
-        sink.log(terminal ? "Teams refused the socket, and it will not reconnect" : "socket dropped", { region: geo, ...(error ? { error: error.message } : {}) });
+        const reason = error?.message ?? "the connection closed";
+        if (terminal) sink.connection({ state: "gave up", reason });
+        else if (down.size === 0) sink.connection({ state: "dropped", reason });
+        down.add(geo);
       });
       app.socketMode?.events.on("reconnected", ({ geo }) => {
-        const since = (this.#droppedAt.get(geo) ?? Date.now()) - 60_000;
-        this.#droppedAt.delete(geo);
-        sink.log("socket reconnected", { region: geo });
-        this.#recover(sink, since).catch((error) => sink.log("backfill failed", { error: String(error) }));
+        down.delete(geo);
+        if (down.size === 0) sink.connection({ state: "back", replayed: false });
       });
       try {
         await app.start();
       } catch (error) {
+        // MSAL gives a failed request this code and drops fetch's own error: https://github.com/AzureAD/microsoft-authentication-library-for-js/blob/msal-node-v7.2.2/lib/msal-node/src/network/HttpClient.ts
+        if (noAnswer(error) || (error as { errorCode?: unknown }).errorCode === "network_error") throw new NoAnswer(`Teams did not answer: ${errorText(error)}`, { cause: error });
         throw new Error(`Teams did not open the socket (Socket Mode): ${errorText(error)}. If the app was made without Socket Mode, set "mode": "http" (the teams-channel skill says how).`, { cause: error });
       }
       return;
     }
     await app.initialize();
+    stopping.throwIfAborted();
     const adapter = app.server.adapter as RouteAdapter;
     if (playground) {
       this.#playground = await this.#servePlayground(adapter);
@@ -321,14 +317,11 @@ export class TeamsChannel implements ChannelAdapter {
     this.#app = undefined;
     this.#tokens.clear();
     await app?.stop().catch(() => {});
-    await Promise.allSettled([...this.#backfills]);
     await this.#storing.catch(() => {});
   }
 
-  #track<T>(work: Promise<T>): Promise<T> {
-    this.#backfills.add(work);
-    void work.finally(() => this.#backfills.delete(work)).catch(() => {});
-    return work;
+  savedStarts(): SavedStarts | undefined {
+    return savedStarts<number>(this.#stateFile, (conversation) => this.place(conversation), (at) => at);
   }
 
   async #servePlayground(adapter: RouteAdapter): Promise<{ server: Server; url: string }> {
@@ -447,7 +440,7 @@ export class TeamsChannel implements ChannelAdapter {
       mark(node.cells);
     };
     for (const attachment of messageBody.attachments) {
-      if (attachment.contentType !== "application/vnd.microsoft.card.adaptive") continue;
+      if (attachment.contentType !== ADAPTIVE_CARD) continue;
       if (typeof attachment.content === "string") attachment.content = JSON.parse(attachment.content);
       mark(attachment.content);
     }
@@ -563,6 +556,19 @@ export class TeamsChannel implements ChannelAdapter {
     }
   }
 
+  #other(kind: "other" | "state", activity: Activity, where: Where | undefined, at: number, name: string | undefined = activity.name): Happening {
+    const by = this.#personOf(activity.from);
+    return {
+      kind,
+      at,
+      ...(where ? { place: this.#placeInfo(where.conversation), ...this.#thread(where) } : {}),
+      ...by,
+      fromMe: by.person !== undefined && by.person.address === this.me?.address,
+      text: [activity.type, name].filter(Boolean).join(" "),
+      raw: activity,
+    };
+  }
+
   async translate(value: unknown): Promise<Happening[]> {
     const raw = value as Raw;
     if (raw.source === "history") return this.#history(raw.conversation, raw.message, raw.since);
@@ -571,19 +577,22 @@ export class TeamsChannel implements ChannelAdapter {
     const where = whereOf(activity);
     const time = Date.parse(activity.timestamp ?? "");
     const when = Number.isFinite(time) ? time : at;
+    const other = () => [this.#other("other", activity, where, when)];
     switch (activity.type) {
       case "message":
-        if (!where) return [];
+        if (!where) return other();
         return activity.value !== undefined && !activity.text ? [this.#submit(activity, where, when)] : [this.#message("message", activity, where, when)];
       case "messageUpdate":
-        return where ? [this.#message("edit", activity, where, when)] : [];
+        return where ? [this.#message("edit", activity, where, when)] : other();
       case "messageDelete":
-        if (!where || !activity.id) return [];
+        if (!where || !activity.id) return other();
         return [{ kind: "delete", at: when, place: this.#placeInfo(where.conversation), message: this.#messageAt(where, activity.id), ...this.#thread(where), fromMe: false, raw: activity }];
       case "messageReaction":
-        return where ? this.#reactions(activity, where, when) : [];
-      case "conversationUpdate":
-        return where ? this.#conversationUpdate(activity, where, when) : [];
+        return where && activity.replyToId ? this.#reactions(activity, where, when) : other();
+      case "conversationUpdate": {
+        const changes = where ? this.#conversationUpdate(activity, where, when) : [];
+        return changes.length ? changes : [this.#other("state", activity, where, when, activity.channelData?.eventType)];
+      }
       case "installationUpdate": {
         const added = String(activity.action ?? "").startsWith("add");
         const place = where ? this.#placeInfo(where.conversation) : undefined;
@@ -601,9 +610,13 @@ export class TeamsChannel implements ChannelAdapter {
       }
       case "invoke":
         return [this.#invoke(activity, where, when)];
+      case "event": {
+        const read = activity.value?.lastReadMessageId;
+        if (activity.name !== READ_RECEIPT || !where || !read) return other();
+        return [{ kind: "receipt", at: when, place: this.#placeInfo(where.conversation), message: this.#messageAt(where, String(read)), ...this.#personOf(activity.from), fromMe: false, text: "read", raw: activity }];
+      }
       default:
-        if (!where) return [];
-        return [{ kind: "system", at: when, place: this.#placeInfo(where.conversation), ...this.#personOf(activity.from), fromMe: false, text: `Teams activity ${activity.type}${activity.name ? ` ${activity.name}` : ""}`, raw: activity }];
+        return other();
     }
   }
 
@@ -714,7 +727,6 @@ export class TeamsChannel implements ChannelAdapter {
 
   /** Teams sends reaction events only for the bot's own messages (https://learn.microsoft.com/microsoftteams/platform/agents-in-teams/agent-reactions#listen-for-reaction-events). */
   #reactions(activity: Activity, where: Where, at: number): Happening[] {
-    if (!activity.replyToId) return [];
     const happenings: Happening[] = [];
     for (const [list, kind] of [
       [activity.reactionsAdded, "reaction_added"],
@@ -899,58 +911,24 @@ export class TeamsChannel implements ChannelAdapter {
     return { address: this.place(conversation), kind, ...(name ? { name } : {}) };
   }
 
-  async backfill(sink: ChannelSink): Promise<void> {
-    const lastAlive = sink.lastAlive();
-    if (lastAlive === undefined || this.#options.playground) return;
-    await this.#recover(sink, lastAlive);
-  }
-
-  #recover(sink: ChannelSink, since: number): Promise<void> {
-    const run = this.#refilling.then(() => this.#backfill(sink, since));
-    this.#refilling = run.catch(() => {});
-    return this.#track(run);
-  }
-
-  async #backfill(sink: ChannelSink, from: number): Promise<void> {
-    const stopping = this.#stopping.signal;
-    const catchUp = this.#catchUp;
-    catchUp.missed(from);
-    const round = catchUp.round;
-    const places: { place: string; conversation: string; kind: string; since: number }[] = [];
+  async backfill(sink: ChannelSink, missed: MissedMessages): Promise<void> {
+    if (this.#options.playground) return;
     for (const place of await sink.places()) {
       const parsed = this.#tryParse(place);
       if (!parsed || !("conversation" in parsed)) continue;
-      const conversation = parsed.conversation;
+      const { conversation } = parsed;
       const kind = placeKind(conversation, this.#state.conversations[conversation]?.type);
       if (kind === "dm") continue;
-      const since = catchUp.claim(conversation);
-      if (since !== undefined) places.push({ place, conversation, kind, since });
-    }
-    if (places.length) this.#save();
-    let added = 0;
-    for (const { place, conversation, kind, since } of places) {
-      if (stopping.aborted) return;
-      try {
+      await missed.read(place, async (since) => {
         const messages = kind === "channel" ? await this.#channelHistory(conversation, since) : await this.#chatHistory(conversation, since);
         messages.sort((a, b) => (Date.parse(a.createdDateTime ?? "") || 0) - (Date.parse(b.createdDateTime ?? "") || 0));
         for (const message of messages) {
-          if (stopping.aborted) return;
+          missed.signal.throwIfAborted();
           const where = this.#graphWhere(conversation, message);
           await sink.receive(`history:${messageKey(where, message.id)}:${message.lastModifiedDateTime ?? ""}`, { source: "history", conversation, message, since } satisfies Raw);
-          added++;
         }
-        if (stopping.aborted) return;
-        catchUp.done(conversation, round);
-        this.#save();
-      } catch (error) {
-        if (stopping.aborted) return;
-        sink.log("backfill skipped a place; it is read again from the same start next time", { place, error: errorText(error) });
-      }
+      });
     }
-    if (stopping.aborted) return;
-    catchUp.finished(round);
-    this.#save();
-    sink.log("backfill done", { messages: added });
   }
 
   /**
@@ -1013,16 +991,22 @@ export class TeamsChannel implements ChannelAdapter {
     }
   }
 
-  checkText(_to: Address, text: string): string | undefined {
-    return refusal(this.#outgoing(text).text);
+  buttons(_to: Address, text: string, choices: Choices): true | string {
+    if (choices.length > MAX_BUTTONS) return `Teams shows at most ${MAX_BUTTONS} buttons on a card`;
+    return refusal(this.#outgoing(text).text, choiceCard(choices)) ? `with the buttons, the message would pass Teams' ${MAX_BYTES} bytes` : true;
   }
 
-  async send(to: Address, text: string, sendId: string): Promise<SentMessage> {
+  checkText(_to: Address, text: string, _line?: AutomaticLine, choices?: Choices): string | undefined {
+    return refusal(this.#outgoing(text).text, choices && choiceCard(choices));
+  }
+
+  async send(to: Address, text: string, sendId: string, _line?: AutomaticLine, choices?: Choices): Promise<SentMessage> {
     const { text: content, entities } = this.#outgoing(text);
-    const refused = refusal(content);
-    if (refused) throw new Error(refused);
-    const target = await this.#target(to);
-    const activity: Activity = { type: "message", text: content, textFormat: "markdown", ...(entities.length ? { entities } : {}) };
+    const card = choices && choiceCard(choices);
+    const refused = refusal(content, card);
+    if (refused) throw new NotSent(refused);
+    const target = await beforePost(() => this.#target(to));
+    const activity: Activity = { type: "message", text: content, textFormat: "markdown", ...(entities.length ? { entities } : {}), ...(card ? { attachments: [card] } : {}) };
     const conversationId = target.root ? `${target.conversation};messageid=${target.root}` : target.conversation;
     // An in-thread reply goes to /replyChains/<root> of the containing chat (https://learn.microsoft.com/microsoftteams/platform/bots/how-to/conversations/agent-chat-threads#send-an-in-thread-reply).
     const chat = this.#state.conversations[target.conversation]?.chat ?? target.conversation;
@@ -1044,16 +1028,17 @@ export class TeamsChannel implements ChannelAdapter {
   /** Clients show a typing activity for three seconds (https://github.com/microsoft/botframework-sdk/blob/ed8adc25069b8f94c18ff34cf834741f993dc360/specs/botframework-activity/botframework-activity.md#typing-activity). */
   readonly working: WorkingSign = {
     every: 3_000,
+    where: (at) => {
+      const parsed = this.#parse(at);
+      const inChat = "conversation" in parsed && !parsed.root && placeKind(parsed.conversation, this.#state.conversations[parsed.conversation]?.type) !== "channel";
+      return inChat ? this.place(parsed.conversation) : at;
+    },
     show: async (at) => {
       const target = await this.#target(at);
       const conversationId = target.root ? `${target.conversation};messageid=${target.root}` : target.conversation;
       await this.#fetch("bot", "POST", `${this.#serviceUrl(target.conversation)}/v3/conversations/${conversationId}/activities`, { type: "typing" }, { once: true });
     },
   };
-
-  async findSent(_to: Address, _sendId: string, _since: number): Promise<SentMessage | undefined> {
-    return undefined;
-  }
 
   /**
    * The converter parses GitHub's Markdown (https://github.com/vercel/chat/blob/chat%404.47.0/packages/chat/src/markdown.ts#L480-L481),
@@ -1157,7 +1142,7 @@ export class TeamsChannel implements ChannelAdapter {
     } else {
       throw new Error(`not a Teams file URL: ${url.origin}`);
     }
-    const response = await fetch(url, { headers, signal, redirect: "error" });
+    const response = await download("Teams", url, this.#requestTimeout, { headers, signal, redirect: "error" });
     if (!response.ok || !response.body) throw new Error(`Teams answered ${response.status} ${response.statusText}`);
     return Readable.fromWeb(response.body as WebReadableStream<Uint8Array>);
   }
@@ -1170,13 +1155,14 @@ export class TeamsChannel implements ChannelAdapter {
     const body = query ? undefined : params;
     if (graph) {
       const base = path.startsWith("/beta/") ? this.#graph.replace(/\/v1\.0$/, "") : this.#graph;
-      return this.#fetch("graph", verb, `${base}${path}${query?.size ? `?${query}` : ""}`, body);
+      return this.#fetch("graph", verb, `${base}${path}${query?.size ? `?${query}` : ""}`, body, { posts: verb === "POST" && /\/(?:messages|replies)$/.test(path) });
     }
     if (!path.startsWith("/v3/")) throw new Error(`a Teams path starts with /v3/, for example /v3/conversations/<ID>/activities; for Microsoft Graph, use "graph:${verb} ${path}"`);
     const conversation = /^\/v3\/conversations\/([^/;]+)/.exec(path)?.[1];
     const [, posted, replied] = (verb === "POST" && (body?.type === undefined || body.type === "message") && /^\/v3\/conversations\/([^/]+)\/activities(?:\/([^/]+))?$/.exec(path)) || [];
     if (posted && conversation) await this.#sink?.sending(this.place(conversation));
-    const result = await this.#fetch("bot", verb, `${this.#serviceUrl(conversation)}${path}${query?.size ? `?${query}` : ""}`, body);
+    const opens = verb === "POST" && path === "/v3/conversations" && body?.activity !== undefined;
+    const result = await this.#fetch("bot", verb, `${this.#serviceUrl(conversation)}${path}${query?.size ? `?${query}` : ""}`, body, { posts: Boolean(posted) || opens });
     const [, changed, edited] = (verb === "PUT" && /^\/v3\/conversations\/([^/]+)\/activities\/([^/]+)$/.exec(path)) || [];
     const id = edited ?? (result as { id?: unknown } | null)?.id;
     if ((posted || changed) && typeof id === "string") {
@@ -1190,7 +1176,7 @@ export class TeamsChannel implements ChannelAdapter {
       };
       const key = messageKey(whereOf(activity)!, id);
       const eventId = edited ? `edited:${key}:${activity.timestamp}` : `sent:${key}`;
-      await this.#sink?.receive(eventId, { source: "sent", activity, ...(edited ? { edited: true } : {}) } satisfies Raw).catch((error: unknown) => this.#sink?.log("sent message not stored", { error: String(error) }));
+      await this.#sink?.store(eventId, { source: "sent", activity, ...(edited ? { edited: true } : {}) } satisfies Raw).catch((error: unknown) => this.#sink?.log("sent message not stored", { error: String(error) }));
     }
     return result;
   }
@@ -1226,44 +1212,44 @@ export class TeamsChannel implements ChannelAdapter {
   async #fetch(kind: "bot" | "graph", method: string, url: string, body?: unknown, { once = false, posts = false } = {}): Promise<unknown> {
     const stopping = this.#stopping.signal;
     const retryMs = this.#endpoints.timeouts?.retry ?? RETRY_MS;
+    const platform = kind === "graph" ? "Microsoft Graph" : "Teams";
     const started = Date.now();
     for (let attempt = 1; ; attempt++) {
-      if (stopping.aborted) throw new TeamsError(`channel ${this.id} stopped`);
-      const signal = AbortSignal.any([stopping, AbortSignal.timeout(this.#requestTimeout)]);
-      let wait: number;
-      let failure: string;
-      let sent = false;
+      let failure: NotSent;
       try {
-        const token = await abortable(() => this.#token(kind), signal);
-        sent = true;
-        const response = await fetch(url, {
-          method,
-          headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}), accept: "application/json" },
-          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-          signal,
-          redirect: "error",
+        return await ask({ platform, changes: posts, ms: this.#requestTimeout, channel: this.id, stopping }, async ({ signal, send, unclear }) => {
+          const token = await abortable(() => this.#token(kind), signal);
+          const response = await send(url, {
+            method,
+            headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}), accept: "application/json" },
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+            redirect: "error",
+          });
+          const text = await response.text();
+          const data = text ? parseJson(text) : null;
+          if (response.ok) return data;
+          const error = new TeamsError(`${platform} answered ${response.status}${answerText(data, text)}`, RETRY_STATUS.has(response.status) ? (retryAfter(response.headers.get("retry-after")) ?? backoff(attempt)) : undefined);
+          throw response.status >= 500 ? unclear(error) : error;
         });
-        const text = await response.text();
-        const data = text ? parseJson(text) : null;
-        if (response.ok) return data;
-        failure = `${kind === "graph" ? "Microsoft Graph" : "Teams"} answered ${response.status}${answerText(data, text)}`;
-        if (posts && response.status >= 500) throw new TeamsError(`${failure}; the message may have been sent, so it was not sent again`);
-        if (!RETRY_STATUS.has(response.status)) throw new TeamsError(failure);
-        wait = retryAfter(response.headers.get("retry-after")) ?? backoff(attempt);
       } catch (error) {
-        if (error instanceof TeamsError) throw error;
-        if (stopping.aborted) throw new TeamsError(`channel ${this.id} stopped${posts && sent ? "; the message may have been sent" : ""}`);
-        failure = `${kind === "graph" ? "Microsoft Graph" : "Teams"} did not answer: ${errorText(error)}`;
-        if (posts && sent && !notConnected(error)) throw new TeamsError(`${failure}; the message may have been sent, so it was not sent again`);
-        wait = backoff(attempt);
+        if (error instanceof Unclear || stopping.aborted || (error instanceof TeamsError && error.retryAfter === undefined)) throw error;
+        failure = error as NotSent;
       }
-      if (once || Date.now() - started >= retryMs) throw new TeamsError(`${failure}; tried for ${Math.round((Date.now() - started) / 1000)} s, then gave up`);
+      if (once || Date.now() - started >= retryMs) throw new TeamsError(`${failure.message}; tried for ${Math.round((Date.now() - started) / 1000)} s, then gave up`);
+      const wait = (failure instanceof TeamsError ? failure.retryAfter : undefined) ?? backoff(attempt);
       await sleep(Math.min(wait, Math.max(retryMs - (Date.now() - started), 0)), undefined, { signal: stopping }).catch(() => {});
     }
   }
 }
 
-class TeamsError extends Error {}
+class TeamsError extends NotSent {
+  readonly retryAfter: number | undefined;
+
+  constructor(message: string, retryAfter?: number) {
+    super(message);
+    this.retryAfter = retryAfter;
+  }
+}
 
 /**
  * The conversation of an activity, without ";messageid=", and the root of its thread: the ";messageid=" of the
@@ -1300,10 +1286,6 @@ function activityEventId(activity: Activity): string {
  */
 function messageKey(where: Where, id: string): string {
   return where.root && where.root !== id ? `${where.conversation}/${where.root}/${id}` : `${where.conversation}/${id}`;
-}
-
-function messageTime(id: string | undefined): number | undefined {
-  return id && /^\d{12,14}$/.test(id) ? Number(id) : undefined;
 }
 
 function changedAfter(message: GraphMessage, since: number): boolean {
@@ -1494,9 +1476,15 @@ function reactionType(emoji: string): string {
   );
 }
 
-function refusal(text: string): string | undefined {
-  const bytes = Buffer.byteLength(text, "utf8");
-  return bytes > MAX_BYTES ? `Teams allows about ${MAX_BYTES} bytes in one message; this one has ${bytes}. Send it in parts, or as a page.` : undefined;
+function refusal(text: string, card?: unknown): string | undefined {
+  const bytes = Buffer.byteLength(text, "utf8") + (card ? Buffer.byteLength(JSON.stringify(card), "utf8") : 0);
+  return bytes > MAX_BYTES ? `Teams allows about ${MAX_BYTES} bytes in one message; this one has ${bytes}${card ? ", its buttons included" : ""}. Send it in parts, or as a page.` : undefined;
+}
+
+/** The press of an Action.Execute gives its verb and data, not its title (https://learn.microsoft.com/adaptive-cards/authoring-cards/universal-action-model#request-format). */
+function choiceCard(choices: Choices): Record<string, unknown> {
+  const actions = choices.map((choice, index) => ({ type: "Action.Execute", title: choice, verb: choiceId(index), data: { choice } }));
+  return { contentType: ADAPTIVE_CARD, content: { type: "AdaptiveCard", version: "1.5", body: [], actions } };
 }
 
 function escapeHtml(text: string): string {
@@ -1560,19 +1548,6 @@ function backoff(attempt: number): number {
   return base + Math.floor(Math.random() * base * 0.5);
 }
 
-const CONNECT_FAILURES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
-
-function notConnected(error: unknown): boolean {
-  return connectFailure((error as { cause?: unknown } | undefined)?.cause);
-}
-
-/** When every address it tried fails, Node emits one AggregateError (https://nodejs.org/docs/latest-v24.x/api/net.html#socketconnectoptions-connectlistener). */
-function connectFailure(error: unknown): boolean {
-  if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(connectFailure);
-  const code = (error as { code?: unknown } | undefined)?.code;
-  return typeof code === "string" && CONNECT_FAILURES.has(code);
-}
-
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1580,9 +1555,9 @@ function errorText(error: unknown): string {
 function readState(file: string): State {
   try {
     const value = JSON.parse(readFileSync(file, "utf8")) as Partial<State>;
-    return { conversations: value.conversations ?? {}, people: value.people ?? {}, dms: value.dms ?? {}, ...readCatchUp(value) };
+    return { conversations: value.conversations ?? {}, people: value.people ?? {}, dms: value.dms ?? {} };
   } catch {
-    return { conversations: {}, people: {}, dms: {}, recovering: {} };
+    return { conversations: {}, people: {}, dms: {} };
   }
 }
 

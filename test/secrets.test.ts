@@ -101,17 +101,19 @@ describe("known secrets", () => {
     expect(secrets.mask(`a ${TOKEN}`)).toBe(`a ${MASK}`);
   });
 
-  it("stays cheap: 50 secrets over 50 KB of output", () => {
+  it("stays cheap with 50 secrets over 50 KB of output: it looks at the files once a second, not at each output", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const dir = folder();
     const lines = Array.from({ length: 50 }, (_, i) => `K${i}=secret-${i}-${"x".repeat(20 + i)}-${i * 7919}`);
     writeFileSync(join(dir, "many.env"), lines.join("\n"));
-    const secrets = new KnownSecrets(() => [dir]);
+    let looks = 0;
+    const secrets = new KnownSecrets(() => (looks++, [dir]));
     const text = "ordinary output line with words and numbers 12345\n".repeat(1_000);
-    secrets.mask(text);
-    const start = performance.now();
-    for (let i = 0; i < 100; i++) secrets.mask(text);
-    const each = (performance.now() - start) / 100;
-    expect(each).toBeLessThan(5);
+    for (let i = 0; i < 100; i++) expect(secrets.mask(text)).toBe(text);
+    expect(looks).toBe(1);
+    vi.setSystemTime(Date.now() + 1_100);
+    expect(secrets.mask(`${text}${lines[49]!.split("=")[1]}`)).toBe(`${text}${MASK}`);
+    expect(looks).toBe(2);
   });
 });
 
@@ -123,7 +125,7 @@ describe("masking in a running bot", { timeout: 90_000 }, () => {
     await model?.close();
   });
 
-  it("gives the model and the log [secret] for a secret in a command's output, also split across chunks, in a script's result and in a routine's", async () => {
+  it("gives the model and the log [secret] for a secret in a command's output, also split across chunks, in a script's result, short or long, and in a routine's", async () => {
     const SECRET = "sk-live-0123456789ABCDEFghij";
     const CHAT_TOKEN = "chat-token-0123456789";
     const VNC = "testpw12";
@@ -135,6 +137,11 @@ describe("masking in a running bot", { timeout: 90_000 }, () => {
       if (last?.role !== "user") return { text: "done" };
       if (last.content.includes("please cat")) return { call: { name: "bash", arguments: { command: `cat '${file}'; printf 'sk-live-01234'; sleep 0.5; printf '56789ABCDEFghij\\n'` } } };
       if (last.content.includes("please look")) return { call: { name: "bash", arguments: { command: `grep -o 'chat-[a-z0-9-]*' '${chat}'; printf 'vnc ${VNC.slice(0, 6)}'; printf '${VNC.slice(6)}\\n'` } } };
+      if (last.content.includes("please read it all")) {
+        const all = `cat '${file}'; head -c 200000 /dev/zero | tr '\\0' x`;
+        const secretAcrossHalfAMebibyte = `head -c ${512 * 1_024 - "SHOP_API_KEY=sk-live-012345678".length} /dev/zero | tr '\\0' x; cat '${file}'; head -c 600000 /dev/zero | tr '\\0' y`;
+        return { call: { name: "codemode", arguments: { code: `const { output } = await tools.bash({ command: ${JSON.stringify(all)} }); const longer = await tools.bash({ command: ${JSON.stringify(secretAcrossHalfAMebibyte)} }); return "script read " + output.length + ": " + output.slice(0, 30) + " and " + (longer.output.match(/sk-live[\\w-]*/) ?? "no part of it") + " in " + JSON.stringify([longer.truncated, longer.output.slice(-3)]);` } } };
+      }
       if (last.content.includes("please script")) {
         return { call: { name: "codemode", arguments: { code: `const r = await tools.bash({ command: ${JSON.stringify(`cat '${file}'`)} }); return "script saw " + JSON.stringify(r);` } } };
       }
@@ -162,6 +169,11 @@ describe("masking in a running bot", { timeout: 90_000 }, () => {
     const scripted = () => agentRequests(model!).flatMap(results).find((text) => text.includes("script saw"));
     await waitFor(() => scripted() !== undefined, { what: "the script's result" });
     expect(scripted()).toContain(`SHOP_API_KEY=${MASK}`);
+
+    gateway.say("general", "alice", `@${ME} please read it all`);
+    const read = () => agentRequests(model!).flatMap(results).find((text) => text.includes("script read"));
+    await waitFor(() => read() !== undefined, { what: "the result of the script with a long output" });
+    expect(read()).toMatch(/script read 2000\d\d: SHOP_API_KEY=\[secret\]\nx+ and no part of it in \[true,"yyy"\]/);
 
     gateway.say("general", "alice", `@${ME} please look`);
     const looked = () => agentRequests(model!).flatMap(results).find((text) => text.includes("vnc "));

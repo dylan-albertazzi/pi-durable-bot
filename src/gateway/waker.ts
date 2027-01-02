@@ -1,13 +1,13 @@
 import { Cause, Clock, Context, Deferred, Effect, Fiber, FiberMap, FiberSet, Layer, Option, Result, type Tracer } from "effect";
-import type { Address, FileInfo, PlaceInfo } from "../core/channel.ts";
-import { type Judge, JudgeRefused } from "../core/judge.ts";
-import type { MessageShown, PlaceWake, PlaceWakeReason, WakeEvent, WakeFile, WakeTarget } from "../core/wake.ts";
+import type { Address, FileInfo, Happening, PlaceInfo } from "../core/channel.ts";
+import { type Judge, type JudgeAnswer, JudgeRefused } from "../core/judge.ts";
+import type { MessageShown, OwnMessage, Happened, PlaceWake, PlaceWakeReason, Receipt, WakeEvent, WakeFile, WakeTarget } from "../core/wake.ts";
 import { Channels } from "./channels.ts";
 import { GatewayConfig } from "./config.ts";
 import { DeliverError, failureText, JudgeError, type LogError, message, NoWakeTarget } from "./errors.ts";
 import { Attachments, filesOf, sameFile } from "./files.ts";
 import { answeredNeeded, inPlaceView, judgeInput, mentionedPeople, type NewEvent, type NewImage, openThread } from "./judge-input.ts";
-import { type LoggedMessage, MessageLog, type RootlessThread, type UndecidedEvent } from "./log.ts";
+import { type LoggedMessage, MessageLog, onceFree, type RootlessThread, type UndecidedEvent } from "./log.ts";
 import { LINK, Telemetry } from "./telemetry.ts";
 import { WakeSpans } from "./tracing.ts";
 
@@ -20,7 +20,19 @@ export interface WakerSettings {
 
 const JUDGE_IMAGES = 4;
 
+const DATA_CHARS = 4_000;
+
+const RECEIPT_MESSAGES = 5;
+
 const JUDGE_RETRY_MS = [2_000, 8_000] as const;
+
+const CALL_JUDGE_MS = 8_000;
+
+const SINCE_IN_CALL = 200;
+
+const CALL_CONTEXT_MESSAGES = 100;
+
+const JUDGE_REST_MS = 30_000;
 
 export const DELIVER_RETRY_MS = [1_000, 2_000, 4_000, 8_000, 16_000] as const;
 
@@ -30,8 +42,12 @@ function answersMe(event: UndecidedEvent): boolean {
   return ANSWER_KINDS.has(event.kind);
 }
 
+const within = ({ thread, message }: UndecidedEvent) => [thread, message].filter((address) => address !== null);
+
+const known = (event: UndecidedEvent) => event.kind !== "other";
+
 function atOnce(event: UndecidedEvent): boolean {
-  return event.mentions_me === 1 || event.place_kind === "dm" || answersMe(event);
+  return event.mentions_me === 1 || (event.place_kind === "dm" && known(event)) || answersMe(event);
 }
 
 function debounceWait(settings: Pick<WakerSettings, "debounceMs" | "debounceMaxMs">, first: number, now: number): number {
@@ -45,6 +61,11 @@ export interface WakerHooks {
 interface WaitedImage {
   readonly info: FileInfo;
   readonly image: NewImage;
+}
+
+interface AskAgain {
+  readonly at: number;
+  readonly words: readonly string[];
 }
 
 interface Batch {
@@ -77,6 +98,8 @@ export class Waker extends Context.Service<
       const batches = new Map<string, Batch>();
       const lastDecision = new Map<string, Fiber.Fiber<void>>();
       const timers = yield* FiberMap.make<string>();
+      const askAgain = new Map<string, AskAgain>();
+      let judgeFailed: { readonly at: number; readonly error: string } | undefined;
       const deciding = yield* FiberSet.make();
       let target: WakeTarget | undefined;
       let stopped = false;
@@ -114,15 +137,18 @@ export class Waker extends Context.Service<
           config.print("wake", { reason: wake.reason, place: wake.place.address, events: wake.events.length });
         });
 
-      const decide = (events: UndecidedEvent[], links: readonly Tracer.AnySpan[]) =>
-        Effect.gen(function* () {
+      const decide = (batch: Batch) => {
+        const all = batch.events;
+        const call = all[0]!.place_kind === "call";
+        const events = call ? newestOfEach(all) : all;
+        return Effect.gen(function* () {
           if (!target) return yield* Effect.fail(new NoWakeTarget({ message: "no wake target" }));
           const bot = target;
           const first = events[0]!;
           const place: PlaceInfo = first.place
             ? { address: first.place, kind: first.place_kind ?? "channel", ...(first.place_name ? { name: first.place_name } : {}) }
             : { address: `${first.channel}:`, kind: "channel", name: first.channel };
-          const ids = events.map((event) => event.id);
+          const ids = all.map((event) => event.id);
           const id = (reason: string) => `${reason}:${place.address}:${ids.at(-1)}`;
           yield* Effect.annotateCurrentSpan({ place: place.address, events: ids.join(",") });
 
@@ -134,35 +160,74 @@ export class Waker extends Context.Service<
                 decision = "steer";
                 judged = undefined;
               }
-              const wakeEvents = yield* withContent(events, files);
-              const wake: PlaceWake = { id: id(reason), reason, place, events: wakeEvents, ...(judged ? { judged } : {}) };
-              yield* log.recordWake(wake, ids, decision);
+              const [content, now] = yield* Effect.all([withContent(events, files), call ? callNow(place.address, ids) : Effect.succeed({})], { concurrency: "unbounded" });
+              const wake: PlaceWake = { id: id(reason), reason, place, ...content, ...(judged ? { judged } : {}), ...now };
+              yield* onceFree(log.recordWake(wake, ids, decision));
               yield* handOver(bot, wake);
             });
 
-          if (bot.isWorkingOn(place.address)) return yield* deliver("steer", "steer");
-          if (place.kind === "dm") return yield* deliver("dm", "dm");
+          if (!call && bot.isWorkingOn(place.address)) return yield* deliver("steer", "steer");
+          if (place.kind === "dm" && events.some(known)) return yield* deliver("dm", "dm");
           if (events.some((event) => event.mentions_me)) return yield* deliver("mention", "mention");
           if (events.some(answersMe)) return yield* deliver("interaction", "interaction");
 
-          const judge = config.judge();
-          if (!judge) return yield* deliver("heard", "heard");
           const settings = config.settings();
-          const answer = yield* Effect.result(askJudge(judge, bot, place, events, settings));
-          if (Result.isFailure(answer)) {
-            config.print("judge failed", { place: place.address, error: failureText(answer.failure) });
-            return yield* deliver("relevant", "relevant", { error: failureText(answer.failure) });
-          }
+          const ask = (judge: Judge) =>
+            askJudge(judge, bot, place, events, settings).pipe(
+              Effect.tapError((failure) => Effect.sync(() => config.print("judge failed", { place: place.address, error: failureText(failure) }))),
+              Effect.result,
+            );
+          const now = yield* Clock.currentTimeMillis;
+          const set = config.judge();
+          const judge = call && judgeFailed && now < judgeFailed.at + JUDGE_REST_MS ? undefined : set;
+          let answer = judge && (yield* ask(judge));
+          if (answer && Result.isSuccess(answer)) judgeFailed = undefined;
+          else if (answer && call) judgeFailed = { at: now, error: failureText(answer.failure) };
+          const own = call && (!answer || Result.isFailure(answer)) ? config.callJudge?.() : undefined;
+          if (own) answer = yield* ask(own);
+          const again = answer && Result.isSuccess(answer) ? answer.success.again : undefined;
+          if (again) askAgain.set(place.address, { at: now + again.inMs, words: again.words });
+          else askAgain.delete(place.address);
+          if (!answer) return yield* deliver("heard", "heard");
+          if (Result.isFailure(answer)) return yield* deliver("relevant", "relevant", { error: failureText(answer.failure) });
           const { related, respond } = answer.success;
           config.print("judge", { place: place.address, events: ids.length, related, respond });
-          if (related >= settings.judgeThreshold && respond >= settings.judgeThreshold) return yield* deliver("relevant", "relevant", answer.success);
-          if (bot.isWorkingOn(place.address)) return yield* deliver("steer", "steer");
+          const by = own ? { by: "own model" as const, ...(set && judgeFailed ? { judgeError: judgeFailed.error } : {}) } : {};
+          if (wanted(answer.success, settings)) return yield* deliver("relevant", "relevant", { ...answer.success, ...by });
+          if (!call && bot.isWorkingOn(place.address, events.flatMap(within))) return yield* deliver("steer", "steer");
           yield* log.setWake(ids, "judge_no");
           yield* Effect.annotateCurrentSpan({ reason: "judge_no" });
         }).pipe(
           Effect.ensuring(Effect.forEach(events, (event) => attachments.drop(event), { discard: true })),
-          Effect.withSpan("wake", { root: true, links: links.map((span) => ({ span, attributes: { [LINK]: "event" } })) }),
+          Effect.withSpan("wake", { root: true, links: batch.spans.map((span) => ({ span, attributes: { [LINK]: "event" } })) }),
         );
+      };
+
+      const gathersFor = (key: string, batch: Batch, now: number): number => {
+        const again = askAgain.get(key);
+        if (!again) return 0;
+        const said = (event: UndecidedEvent, word: string) => event.text?.toLowerCase().includes(word.toLowerCase());
+        if (batch.events.some((event) => atOnce(event) || again.words.some((word) => said(event, word)))) return 0;
+        return Math.max(0, again.at - now);
+      };
+
+      const callNow = (place: Address, ids: readonly number[]) =>
+        Effect.gen(function* () {
+          const live = channels.list().find((channel) => channel.owns(place))?.live;
+          const [scene, { count, newest }] = yield* Effect.all(
+            [Effect.promise(async () => live?.scene(place).catch(() => undefined)), log.sinceLastWake(place, ids, SINCE_IN_CALL)],
+            { concurrency: "unbounded" },
+          );
+          const happened = newest.map((event): Happened => ({
+            kind: event.kind,
+            at: event.at,
+            fromMe: event.from_me === 1,
+            ...(event.person ? { person: { address: event.person, ...(event.person_name ? { name: event.person_name } : {}) } } : {}),
+            ...(event.text !== null ? { text: event.text } : {}),
+            ...(event.changed ? { changed: true as const } : {}),
+          }));
+          return { ...(scene ? { scene } : {}), ...(count ? { since: { count, newest: happened } } : {}) };
+        });
 
       const askJudge = (judge: Judge, bot: WakeTarget, place: PlaceInfo, events: UndecidedEvent[], settings: WakerSettings) =>
         Effect.gen(function* () {
@@ -170,7 +235,7 @@ export class Waker extends Context.Service<
           const waited = yield* judgeImages(judge, events, yield* describeAll);
           const latest: NewEvent[] = yield* describeAll;
           const images = stillThere(waited, latest);
-          const limit = settings.judgeContextMessages;
+          const limit = place.kind === "call" ? Math.max(CALL_CONTEXT_MESSAGES, settings.judgeContextMessages) : settings.judgeContextMessages;
           const forum = place.kind === "forum";
           const newest = latest.reduce((a, b) => (b.at > a.at || (b.at === a.at && (b.message?.seq ?? 0) > (a.message?.seq ?? 0)) ? b : a));
           const end = { at: newest.at, seq: newest.kind === "message" && newest.message ? newest.message.seq : Number.MAX_SAFE_INTEGER };
@@ -205,9 +270,10 @@ export class Waker extends Context.Service<
           const reactions = yield* log.reactions(all.filter((m) => m.deleted_at === null).map((m) => m.address));
           const people = new Map((yield* log.people(mentionedPeople(all))).map((person) => [person.address, person]));
           const threadNames = yield* log.threadNames([...threads, ...shown.flatMap((m) => (m.thread ? [m.thread] : []))]);
+          const openReplies = replies.filter((m) => m.thread === open).length;
           const responsibilities = yield* Effect.promise(() => bot.responsibilities());
           const now = yield* Clock.currentTimeMillis;
-          const build = (history: number, withImages: boolean) =>
+          const build = (history: number, withImages: boolean, threadReplies = openReplies) =>
             judgeInput({
               bot: { name: bot.name, responsibilities, me: channels.running(events[0]!.channel)?.me?.address },
               now,
@@ -226,40 +292,58 @@ export class Waker extends Context.Service<
               people,
               threadNames,
               images: withImages ? images : [],
+              threadReplies,
             });
 
           let history = Math.min(limit, top.length + rootless.length);
           let withImages = images.length > 0;
+          let threadReplies = openReplies;
           let input = build(history, withImages);
+          const shrunk = () => ({ place: place.address, history, images: withImages ? images.length : 0, ...(threadReplies < openReplies ? { thread_replies: threadReplies } : {}) });
           if (judge.fits) {
             const fits = (candidate: ReturnType<typeof build>) => Effect.promise(() => judge.fits!(candidate).catch(() => true));
+            const most = (high: number, candidate: (n: number) => ReturnType<typeof build>) =>
+              Effect.gen(function* () {
+                if (!(yield* fits(candidate(0)))) return undefined;
+                let low = 0;
+                high += 1;
+                while (high - low > 1) {
+                  const middle = Math.floor((low + high) / 2);
+                  if (yield* fits(candidate(middle))) low = middle;
+                  else high = middle;
+                }
+                return low;
+              });
             if (!(yield* fits(input))) {
               let found = false;
               for (const images of withImages ? [true, false] : [false]) {
-                if (!(yield* fits(build(0, images)))) continue;
-                let low = 0;
-                let high = history + 1;
-                if (!images && (yield* fits(build(history, false)))) low = history;
-                while (high - low > 1) {
-                  const middle = Math.floor((low + high) / 2);
-                  if (yield* fits(build(middle, images))) low = middle;
-                  else high = middle;
-                }
-                history = low;
+                const fitting = yield* most(history, (n) => build(n, images));
+                if (fitting === undefined) continue;
+                history = fitting;
                 withImages = images;
                 found = true;
                 break;
               }
-              if (!found) return yield* Effect.fail(new JudgeError({ message: "the new events alone are longer than the judge's model takes", cause: undefined }));
-              config.print("judge input too long", { place: place.address, history, images: withImages ? images.length : 0 });
-              input = build(history, withImages);
+              if (!found) {
+                const fitting = yield* most(openReplies, (n) => build(0, false, n));
+                if (fitting === undefined) return yield* Effect.fail(new JudgeError({ message: "the new events alone are longer than the judge's model takes", cause: undefined }));
+                history = 0;
+                withImages = false;
+                threadReplies = fitting;
+              }
+              config.print("judge input too long", shrunk());
+              input = build(history, withImages, threadReplies);
             }
           }
-          const waits: number[] = [...JUDGE_RETRY_MS];
+          const call = place.kind === "call";
+          const waits: number[] = call ? [] : [...JUDGE_RETRY_MS];
           for (;;) {
             const span = Option.getOrUndefined(yield* Effect.option(Effect.currentSpan));
             const judged = input;
-            const result = yield* Effect.result(Effect.tryPromise({ try: () => judge.judge(judged, span && telemetry.view(span)), catch: (cause) => cause }));
+            const ask = Effect.tryPromise({ try: () => judge.judge(judged, span && telemetry.view(span)), catch: (cause) => cause });
+            const result = yield* Effect.result(
+              call ? Effect.timeoutOrElse(ask, { duration: CALL_JUDGE_MS, orElse: () => Effect.fail<unknown>(new Error(`the judge did not answer within ${CALL_JUDGE_MS / 1_000} s`)) }) : ask,
+            );
             if (Result.isSuccess(result)) {
               yield* Effect.annotateCurrentSpan({ related: result.success.related, respond: result.success.respond, history, images: withImages ? images.length : 0 });
               return result.success;
@@ -268,13 +352,14 @@ export class Waker extends Context.Service<
             if (failure instanceof JudgeRefused && failure.tooLong) {
               const before = JSON.stringify(input);
               let next = input;
-              while ((history > 0 || withImages) && JSON.stringify(next) === before) {
+              while ((history > 0 || withImages || threadReplies > 0) && JSON.stringify(next) === before) {
                 if (history > 0) history = Math.floor(history / 2);
-                else withImages = false;
-                next = build(history, withImages);
+                else if (withImages) withImages = false;
+                else threadReplies = Math.floor(threadReplies / 2);
+                next = build(history, withImages, threadReplies);
               }
               if (JSON.stringify(next) !== before) {
-                config.print("judge input too long", { place: place.address, history, images: withImages ? images.length : 0 });
+                config.print("judge input too long", shrunk());
                 input = next;
                 continue;
               }
@@ -342,7 +427,34 @@ export class Waker extends Context.Service<
           }
           for (const logged of yield* log.messages([...addresses].filter((address) => !messages.has(address)))) messages.set(logged.address, logged);
           const threadNames = yield* log.threadNames([...new Set(events.flatMap((event) => (event.thread ? [event.thread] : [])))]);
-          return events.map((event, index): WakeEvent => toWakeEvent(event, messages, threadNames, files[index]!));
+          const place = events[0]!.place;
+          const newReceipts = place ? yield* log.newReceipts(place, RECEIPT_MESSAGES) : [];
+          for (const logged of yield* log.messages(newReceipts.filter((address) => !messages.has(address)))) messages.set(logged.address, logged);
+          const receipts = new Map<Address, Receipt[]>();
+          for (const { message, status, at } of yield* log.receipts([...new Set([...addresses, ...newReceipts])])) {
+            receipts.set(message, [...(receipts.get(message) ?? []), { status, at }]);
+          }
+          const earlier = events[0]!.place_kind === "document" ? yield* earlierInThreads(events, messages) : new Map<number, LoggedMessage[]>();
+          const wakeEvents = events.map((event, index): WakeEvent => toWakeEvent(event, messages, threadNames, receipts, files[index]!, earlier.get(event.id)));
+          const quoted = new Set(wakeEvents.flatMap((event) => [event.replyTo?.message, event.threadStart && event.thread, event.on && event.message]));
+          const own = newReceipts
+            .filter((message) => !quoted.has(message))
+            .map((message): OwnMessage => ({ message, ...(messages.get(message)?.text ? { text: messages.get(message)!.text } : {}), receipts: receipts.get(message)! }));
+          return { events: wakeEvents, ...(own.length ? { receipts: own } : {}) };
+        });
+
+      const earlierInThreads = (events: readonly UndecidedEvent[], messages: ReadonlyMap<Address, LoggedMessage>) =>
+        Effect.gen(function* () {
+          const shown = new Set(events.map((event) => event.message));
+          const earlier = new Map<number, LoggedMessage[]>();
+          for (const event of events) {
+            const logged = event.message ? messages.get(event.message) : undefined;
+            if (!event.thread || !logged) continue;
+            const before = (yield* log.replies([event.thread], logged)).filter((m) => m.deleted_at === null && !shown.has(m.address));
+            for (const m of before) shown.add(m.address);
+            earlier.set(event.id, before);
+          }
+          return earlier;
         });
 
       const describe = (event: UndecidedEvent): Effect.Effect<NewEvent, LogError> =>
@@ -356,6 +468,7 @@ export class Waker extends Context.Service<
             personName: event.person_name,
             fromMe: event.from_me === 1,
             text: event.text,
+            ...platformData(event),
             thread: event.thread ?? logged?.thread ?? null,
             ...(logged ? { message: logged } : {}),
           };
@@ -366,19 +479,27 @@ export class Waker extends Context.Service<
           Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.sync(() => config.print("wake decision failed", { place, error: failureText(Cause.squash(cause)) })),
         );
 
-      const flush = (key: string) =>
+      const flush = (key: string): Effect.Effect<void> =>
         Effect.uninterruptible(
           Effect.suspend(() => {
             const batch = batches.get(key);
             if (!batch) return Effect.void;
-            batches.delete(key);
+            const call = batch.events[0]!.place_kind === "call";
+            if (!call) batches.delete(key);
             const previous = lastDecision.get(key);
             const decision = Effect.gen(function* () {
               if (previous) {
                 yield* Fiber.await(previous);
                 if (stopped) return;
               }
-              yield* decide(batch.events, batch.spans);
+              if (!call) return yield* decide(batch);
+              const newest = batches.get(key);
+              if (!newest) return;
+              const wait = gathersFor(key, newest, yield* Clock.currentTimeMillis);
+              if (wait > 0) return void (yield* FiberMap.run(timers, key, Effect.andThen(Effect.sleep(wait), flush(key))));
+              yield* FiberMap.remove(timers, key);
+              batches.delete(key);
+              yield* decide(newest);
             }).pipe(reportFailure(key));
             return Effect.map(FiberSet.run(deciding, decision), (fiber) => void lastDecision.set(key, fiber));
           }),
@@ -415,6 +536,7 @@ export class Waker extends Context.Service<
         },
         ownMessage: (place, at) =>
           Effect.sync(() => {
+            askAgain.delete(place);
             try {
               target?.ownMessage?.(place, at);
             } catch (error) {
@@ -434,6 +556,7 @@ export class Waker extends Context.Service<
             batch.events.push(event);
             batch.ids.add(event.id);
             if (Option.isSome(span)) batch.spans.push(span.value);
+            if (event.place_kind === "call") return yield* flush(key);
             if (atOnce(event) && channels.running(event.channel)) {
               yield* FiberMap.remove(timers, key);
               return yield* flush(key);
@@ -446,6 +569,7 @@ export class Waker extends Context.Service<
           yield* Deferred.succeed(stopping, undefined);
           yield* FiberMap.clear(timers);
           batches.clear();
+          askAgain.clear();
           yield* attachments.stop;
           yield* FiberSet.awaitEmpty(deciding);
           lastDecision.clear();
@@ -455,6 +579,12 @@ export class Waker extends Context.Service<
   );
 }
 
+function newestOfEach(events: readonly UndecidedEvent[]): UndecidedEvent[] {
+  return events.filter((event, index) => event.message === null || !events.some((other, at) => at > index && other.message === event.message));
+}
+
+const wanted = ({ related, respond }: JudgeAnswer, { judgeThreshold }: WakerSettings) => related >= judgeThreshold && respond >= judgeThreshold;
+
 const MESSAGE_KINDS = new Set(["message", "edit", "update"]);
 
 const IMAGE_NAME = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/i;
@@ -463,20 +593,35 @@ function isImage(file: { readonly type?: string; readonly name?: string }): bool
   return file.type ? file.type.startsWith("image/") : IMAGE_NAME.test(file.name ?? "");
 }
 
-function shownMessage(m: LoggedMessage): MessageShown {
+function platformData({ data }: UndecidedEvent): { data?: string } {
+  if (data === null) return {};
+  return { data: data.length > DATA_CHARS ? `${data.slice(0, DATA_CHARS)}… (${data.length} characters in all)` : data };
+}
+
+function shownMessage(m: LoggedMessage, receipts: ReadonlyMap<Address, readonly Receipt[]>): MessageShown {
+  const of = receipts.get(m.address);
   return {
     fromMe: m.from_me === 1,
     text: m.text,
     ...(m.person ? { person: { address: m.person, ...(m.person_name ? { name: m.person_name } : {}) } } : {}),
     ...(m.deleted_at !== null ? { deleted: true } : {}),
+    ...(of ? { receipts: of } : {}),
   };
 }
 
-function toWakeEvent(event: UndecidedEvent, messages: ReadonlyMap<string, LoggedMessage>, threadNames: ReadonlyMap<string, string>, files: readonly WakeFile[]): WakeEvent {
+function toWakeEvent(
+  event: UndecidedEvent,
+  messages: ReadonlyMap<string, LoggedMessage>,
+  threadNames: ReadonlyMap<string, string>,
+  receipts: ReadonlyMap<Address, readonly Receipt[]>,
+  files: readonly WakeFile[],
+  earlier: readonly LoggedMessage[] = [],
+): WakeEvent {
   const logged = event.message ? messages.get(event.message) : undefined;
   const root = event.thread && event.thread !== event.message ? messages.get(event.thread) : undefined;
   const answered = logged?.reply_to ? messages.get(logged.reply_to) : undefined;
   const threadName = event.thread ? threadNames.get(event.thread) : undefined;
+  const quote = logged?.quote && !logged.reply_to ? (JSON.parse(logged.quote) as NonNullable<Happening["quote"]>).text : undefined;
   const text = event.kind === "message" || event.kind === "edit" ? (logged?.text ?? event.text) : event.kind === "update" ? null : event.text;
   return {
     id: event.id,
@@ -488,10 +633,14 @@ function toWakeEvent(event: UndecidedEvent, messages: ReadonlyMap<string, Logged
     ...(threadName !== undefined ? { threadName } : {}),
     ...(event.person ? { person: { address: event.person, ...(event.person_name ? { name: event.person_name } : {}) } } : {}),
     ...(text ? { text } : {}),
+    ...platformData(event),
     ...(event.kind === "message" && logged?.edited_at != null ? { edited: true } : {}),
     ...(MESSAGE_KINDS.has(event.kind) && logged?.deleted_at != null ? { deleted: true } : {}),
-    ...(root ? { threadStart: shownMessage(root) } : {}),
-    ...(logged?.reply_to ? { replyTo: { message: logged.reply_to, ...(answered ? shownMessage(answered) : {}) } } : {}),
+    ...(root ? { threadStart: shownMessage(root, receipts) } : {}),
+    ...(earlier.length ? { earlier: earlier.map((m) => ({ ...shownMessage(m, receipts), at: m.at })) } : {}),
+    ...(quote ? { quote } : {}),
+    ...(logged?.reply_to ? { replyTo: { message: logged.reply_to, ...(answered ? shownMessage(answered, receipts) : {}) } } : {}),
+    ...(logged && ANSWER_KINDS.has(event.kind) ? { on: shownMessage(logged, receipts) } : {}),
     ...(files.length ? { files } : {}),
   };
 }

@@ -1,9 +1,9 @@
 import type { Language } from "../core/language.ts";
+import { setProxyCommand, shownProxy } from "../core/proxy.ts";
 import { desktopHeaders } from "./desktop-page.ts";
+import { escape, HTML_LANG } from "./html.ts";
 import { SETUP_WORDS } from "./setup-words.ts";
 
-export const escape = (text: string) =>
-  text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 export const fill = (text: string, values: Record<string, string>) => text.replace(/\{(\w+)\}/g, (_, key: string) => values[key] ?? "");
 
 export interface PageOptions {
@@ -11,6 +11,7 @@ export interface PageOptions {
   quickTunnel?: boolean;
   lan?: boolean;
   local?: boolean;
+  kit?: string;
 }
 
 type NotePage = "init" | "login" | "chat";
@@ -39,7 +40,7 @@ export function setupHeaders(): Record<string, string> {
   return headers;
 }
 
-const kit = "../../__pots/kit/";
+const KIT = "../../__pots/kit/";
 
 function connectionNote(options: PageOptions, page: NotePage): string | undefined {
   const words = SETUP_WORDS[options.lang];
@@ -47,14 +48,21 @@ function connectionNote(options: PageOptions, page: NotePage): string | undefine
   return options.lan ? words.lan : undefined;
 }
 
+function noConnectionNote(lang: Language, run: "pots init" | "pots login"): string {
+  const words = SETUP_WORDS[lang];
+  const proxy = shownProxy();
+  return fill(proxy ? words.noProxyConnection : words.noConnection, { proxy: proxy ?? "", set: setProxyCommand(), run });
+}
+
 export function shell(options: PageOptions, title: string, body: string, script?: "init/init" | "login/login" | "init/chat" | "init/ended", facts = {}): string {
-  const { lang, quickTunnel, lan, local } = options;
+  const { lang, quickTunnel, lan, local, kit = KIT } = options;
   const words = SETUP_WORDS[lang];
   const page: NotePage | undefined = script === "init/init" ? "init" : script === "login/login" ? "login" : script === "init/chat" ? "chat" : undefined;
   const note = page ? connectionNote(options, page) : undefined;
-  const json = JSON.stringify({ lang, words, quickTunnel, lan, local, note, ...facts }).replace(/</g, "\\u003c");
+  const noConnection = noConnectionNote(lang, page === "init" ? "pots init" : "pots login");
+  const json = JSON.stringify({ lang, words, quickTunnel, lan, local, note, noConnection, ...facts }).replace(/</g, "\\u003c");
   return `<!doctype html>
-<html lang="${lang === "zh" ? "zh-CN" : lang === "pt" ? "pt-BR" : "en"}">
+<html lang="${HTML_LANG[lang]}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -82,9 +90,9 @@ ${
 </html>`;
 }
 
-export function endedPage(lang: Language, title: string, note: string, done = false, facts = {}): string {
+export function endedPage(lang: Language, title: string, note: string, done = false, facts = {}, kit = KIT): string {
   return shell(
-    { lang },
+    { lang, kit },
     title,
     `<section class="scene center"><div class="welcome" aria-hidden="true"${done ? ' data-pose="logo"' : ""}></div>
 <h1>${escape(title)}</h1><p>${escape(note)}</p></section>`,
@@ -93,9 +101,9 @@ export function endedPage(lang: Language, title: string, note: string, done = fa
   );
 }
 
-export function renderNotRunning(name: string, lang: Language): string {
+export function renderNotRunning(name: string, lang: Language, kit = KIT): string {
   const w = SETUP_WORDS[lang];
-  return endedPage(lang, fill(w.notRunningTitle, { name }), fill(w.queued, { name }), false, { wait: true });
+  return endedPage(lang, fill(w.notRunningTitle, { name }), fill(w.queued, { name }), false, { wait: true }, kit);
 }
 
 export function renderSetupPage(view: { person: string; local: boolean }, options: PageOptions & { others: readonly string[] }): string {

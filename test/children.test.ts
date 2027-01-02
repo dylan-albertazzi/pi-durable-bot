@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { agentRequests, type FakeModel, type FakeReply, type FakeRequest, isChild, isPing, startFakeModel, wakeLine, wakes } from "./support/fake-model.ts";
+import { agentRequests, type FakeModel, type FakeReply, type FakeRequest, isChild, isPing, newTexts, startFakeModel, wakeLine, wakes } from "./support/fake-model.ts";
 import { ME, pause, TestGateway, waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 
 let model: FakeModel;
 let gateway: TestGateway;
@@ -16,7 +17,11 @@ afterEach(async () => {
 
 function script(request: FakeRequest): FakeReply {
   const last = request.messages.at(-1);
-  if (request.model === "helper" && helperSpent) return { fail: { status: 429, message: "you (alice) have reached your weekly usage limit, upgrade for higher limits" } };
+  if (request.system.startsWith("You judge events")) {
+    const score = newTexts(request).some((text) => text.includes("how far")) ? 0.9 : 0.1;
+    return { text: JSON.stringify({ related: score, respond: score }) };
+  }
+  if (request.model === "helper" && helperSpent) return { fail: { status: 429, message: "you (alice) have reached your weekly usage limit, upgrade for higher limits", ...(helperResets ? { headers: { "retry-after": helperResets } } : {}) } };
   if (request.model === "helper" && helperDown) return { fail: { status: 503, message: "The service is temporarily unavailable" } };
   if (request.model === "coworker" && !isChild(request) && !isPing(request) && mainFails > 0) {
     mainFails--;
@@ -40,7 +45,7 @@ function script(request: FakeRequest): FakeReply {
     if (last.content.includes("wait for go")) return { call: { name: "bash", arguments: { command: "until [ -e go ]; do sleep 0.2; done" } } };
     if (last.content.includes("nap first")) return { call: { name: "bash", arguments: { command: "sleep 8" } } };
     if (last.content.includes("save a memory")) {
-      const index = /Contents of (\S+\/MEMORY\.md) \(the memory of/.exec(request.system)![1]!;
+      const index = /Contents of (\S+\/MEMORY\.md) \(as it was/.exec(request.system)![1]!;
       // In single quotes the shell keeps each backslash (https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_02_02).
       return { call: { name: "bash", arguments: { command: `echo '- [Bob](bob.md) — likes coffee' >> '${index}'` } } };
     }
@@ -64,6 +69,10 @@ function script(request: FakeRequest): FakeReply {
   const tell = /please tell (c\d+) more/.exec(last.content);
   if (tell) return { call: { name: "task", arguments: { action: "send", child: tell[1], message: "more" } } };
   const on = /please \w+ on ([\w-]+\/[\w-]+)/.exec(last.content)?.[1];
+  if (last.content.includes("please wait in this thread")) {
+    const place = /message (test:#general\/[\w-]+)/.exec(last.content)![1];
+    return { call: { name: "task", arguments: { action: "start", title: "waiter", brief: "wait for go", place } } };
+  }
   if (last.content.includes("please wait")) {
     const choice = on ? { model: on, thinking: "low" } : {};
     return { call: { name: "task", arguments: { action: "start", title: "waiter", brief: `wait for go, then answer (${on ?? "no model"})`, ...choice } } };
@@ -85,6 +94,7 @@ function script(request: FakeRequest): FakeReply {
 
 let flaky = 0;
 let helperSpent = false;
+let helperResets: string | undefined;
 let helperDown = false;
 let mainFails = 0;
 
@@ -93,6 +103,7 @@ const HANG = "sleep 6131 & echo $! > hang.pid; echo probing 5901; wait";
 async function setUp(options: { moreModels?: boolean; definition?: Record<string, unknown>; promptCacheSeconds?: number; timeScale?: number } = {}): Promise<void> {
   flaky = 0;
   helperSpent = false;
+  helperResets = undefined;
   helperDown = false;
   mainFails = 0;
   model = await startFakeModel(script);
@@ -164,7 +175,8 @@ describe("children", { timeout: 90_000 }, () => {
     await gateway.stop();
     expect(await gateway.command("trace")).toMatch(/mention\s+test:#general\s+1 event\s+model 3×/);
     expect(await gateway.command("trace")).toMatch(/^Model requests: 5,/m);
-    expect(await gateway.command("trace", "mention:test:#general:1")).toMatch(/^child run, trace [^\n]*\nsubmission \d+ \(placed\)[\s\S]*model fake\/coworker, 100 in \(80% cached\), 10 out, stop/m);
+    const [wake] = gateway.query<{ id: string }>("SELECT id FROM bot_wakes WHERE reason = 'mention'");
+    expect(await gateway.command("trace", wake!.id)).toMatch(/^child run, trace [^\n]*\nsubmission \d+ \(placed\)[\s\S]*model fake\/coworker, 100 in \(80% cached\), 10 out, stop/m);
   });
 
   it("gives a result too long for a tool's output whole, in a file", async () => {
@@ -282,7 +294,7 @@ describe("children", { timeout: 90_000 }, () => {
     await waitFor(() => wake()[0]?.status === "unanswered", { what: "the withdrawn wake" });
     expect(wake()).toEqual([{ status: "unanswered", reason: "aborted" }]);
     writeFileSync(join(gateway.botDir, "workspace", "go-main"), "");
-    await waitFor(() => mainRequests().some((request) => request.messages.at(-1)?.role === "tool" && request.messages.at(-3)!.content.includes("please hold")), { what: "the end of the main agent's command", timeout: 20_000 });
+    await waitFor(() => mainRequests().some((request) => request.messages.at(-1)?.role === "tool" && request.messages.at(-3)!.content.includes("please hold")), { what: "the end of the main agent's command" });
     await pause(1_000);
     expect(mainRequests().some((request) => request.messages.some((message) => message.content.startsWith("[wake] your child")))).toBe(false);
     expect(reports()).toHaveLength(0);
@@ -353,8 +365,7 @@ describe("children", { timeout: 90_000 }, () => {
     await waitFor(() => ended("c1"), { what: "the child's end" });
     expect(readFileSync(index, "utf8")).toBe("- [Alice](alice.md) — likes tea\n- [Bob](bob.md) — likes coffee\n");
     const [first, second] = model.requests.filter(isChild);
-    expect(first!.system).toMatch(/# Memory\n\nMemory keeps facts and pointers that must outlast a page: [^\n]+ The message log keeps everything that was said\. [^\n]+\n\nContents of \S+[\\/]memory\/MEMORY\.md \(the memory of Coworker, as it was when you started\):\n\n- \[Alice\]\(alice\.md\) — likes tea\n\n/);
-    expect(first!.system).not.toContain("A memory file:");
+    expect(first!.system).toMatch(/# Memory\n\nYour memory is the message log\. [\s\S]+\n\nContents of \S+[\\/]memory\/MEMORY\.md \(as it was when you started\):\n\n- \[Alice\]\(alice\.md\) — likes tea\n\n/);
     expect(first!.system).not.toContain("links to files that do not exist");
     expect(second!.system).toBe(first!.system);
     expect(await gateway.command("children")).toMatch(/^c1 "note": .*, thinking max$/m);
@@ -410,19 +421,42 @@ describe("children", { timeout: 90_000 }, () => {
     expect(gateway.pots("status")).toMatch(/\nmodel fake\/helper: held, .+ \(my model's usage limit is reached\); next check .+; last error: 429: .*weekly usage limit.*; children stopped for it: coworker\/c1/);
 
     const results = () => agentRequests(model).flatMap((request) => (request.messages.at(-1)?.role === "tool" ? [request.messages.at(-1)!.content] : []));
-    const before = results().length;
     gateway.say("general", "alice", `@${ME} please research on fake/helper`);
-    await waitFor(() => results().length > before, { what: "the refusal" });
-    expect(results().at(-1)).toBe("Not started: Pots stopped asking fake/helper: its usage limit is reached.");
+    await waitFor(() => results().some((result) => result.startsWith("Not started")), { what: "the refusal" });
+    expect(results()).toContain("Not started: Pots stopped asking fake/helper: its usage limit is reached.");
     expect(model.requests.filter(isChild)).toHaveLength(1);
 
     helperSpent = false;
-    await waitFor(() => wakes(model).some((wake) => wake.startsWith("[wake] fake/helper answers again")), { what: "the wake", timeout: 20_000 });
+    await waitFor(() => wakes(model).some((wake) => wake.startsWith("[wake] fake/helper answers again")), { what: "the wake" });
     const wake = wakes(model).find((each) => each.startsWith("[wake] fake/helper answers again"))!;
     expect(wake).toMatch(/\nYour children that stopped for fake\/helper, and wait for a message:\n- c1 "research", for test:#general, stopped at .+ \(model_error: Pots stopped asking fake\/helper: its usage limit is reached\)\n/);
     expect(gateway.pots("status")).not.toMatch(/\nmodel /);
     await pause(1_000);
     expect(wakes(model).filter((each) => each.startsWith("[wake] fake/helper answers again"))).toHaveLength(1);
+    forgetFailures();
+  });
+
+  it("starts a child before the time its model's provider named once the model answers a ping, and does not start it while it does not", async () => {
+    await setUp({ moreModels: true, timeScale: 0.01 });
+    helperSpent = true;
+    helperResets = "86400";
+    const pings = () => model.requests.filter((request) => isPing(request) && request.model === "helper").length;
+    const refusals = () => agentRequests(model).filter((request) => /^Not started: Pots stopped asking fake\/helper: its usage limit is reached\. \(Pots: its provider says to wait until /.test(request.messages.at(-1)!.content)).length;
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => reports().length === 1, { what: "the failure's report" });
+    await pause(1_000);
+    expect(pings()).toBe(0);
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => refusals() === 1, { what: "the refusal" });
+    expect(pings()).toBe(1);
+
+    helperSpent = false;
+    await pause(1_000);
+    expect(pings()).toBe(1);
+    gateway.say("general", "alice", `@${ME} please research on fake/helper`);
+    await waitFor(() => ended("c2"), { what: "the second child's end" });
+    expect(pings()).toBe(2);
+    expect(reports()).toHaveLength(1);
     forgetFailures();
   });
 
@@ -524,7 +558,7 @@ describe("children", { timeout: 90_000 }, () => {
     await setUp({ promptCacheSeconds: 12 });
     gateway.say("general", "alice", `@${ME} please research slowly`);
     const warms = () => model.requests.filter((request) => isChild(request) && request.maxTokens === 1);
-    await waitFor(() => warms().length >= 2, { timeout: 20_000, what: "two warms of the child" });
+    await waitFor(() => warms().length > WAIT_MS / 12_000, { what: "more warms of the child than entries that expire in the wait" });
     const { maxTokens: _, at: _at, ...first } = model.requests.find((request) => isChild(request) && request.maxTokens !== 1)!;
     for (const { maxTokens: _cap, at: _when, ...warm } of warms()) expect(warm).toEqual(first);
     gateway.say("general", "alice", `@${ME} stop the research`);
@@ -532,6 +566,29 @@ describe("children", { timeout: 90_000 }, () => {
     const stopped = warms().length;
     await pause(5_000);
     expect(warms()).toHaveLength(stopped);
+  });
+
+  it("brings the bot each message in the thread its child works for, while the judge decides on the rest of the channel", async () => {
+    await setUp({ definition: { judge: "main" } });
+    const decided = (text: string) => gateway.query<{ wake: string | null }>("SELECT wake FROM gw_events WHERE text = ?", text)[0]?.wake;
+    const thread = gateway.say("general", "alice", `@${ME} please wait in this thread`);
+    await waitFor(() => model.requests.some(isChild), { what: "the child" });
+
+    const decide = async (text: string, within?: string) => {
+      gateway.say("general", "bob", text, within);
+      await waitFor(() => Boolean(decided(text)), { what: `the decision on "${text}"` });
+      return decided(text);
+    };
+    expect(await decide("lunch?")).toBe("judge_no");
+    expect(await decide("make it blue", thread)).toBe("steer");
+    expect(await decide("how far is it?", thread)).toBe("relevant");
+
+    await waitFor(() => wakes(model).some((text) => text.includes("how far")), { what: "the wakes" });
+    for (const said of ["make it blue", "how far"]) {
+      expect(wakes(model).find((text) => text.includes(said))).toMatch(new RegExp(`^Your children working for this place \\(1\\):\\n- c1 "waiter": working, for \\d+ s, for test:#general/${thread}$`, "m"));
+    }
+    go();
+    await waitFor(() => ended("c1"), { what: "the child's end" });
   });
 
   it("shows what a child that hangs in a command does, and interrupt ends only the command: the child takes the message that waited", async () => {

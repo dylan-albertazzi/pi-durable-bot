@@ -8,6 +8,7 @@ import type { TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramMess
 import { defaultEmojiResolver, markdownToPlainText } from "chat";
 import type {
   Address,
+  AutomaticLine,
   ChannelAdapter,
   ChannelConfig,
   ChannelEnv,
@@ -19,14 +20,19 @@ import type {
   SentMessage,
   WorkingSign,
 } from "../../core/channel.ts";
-import { nestedOf } from "../../core/channel.ts";
+import { beforePost, nestedOf, NotSent, quietLogger } from "../../core/channel.ts";
+import { type Choices, choiceId } from "../../core/choices.ts";
 import { expandHome, readSecrets } from "../../core/env-file.ts";
 import { onceId } from "../../core/forms.ts";
 import { keepLineBreaks, linkBareUrls } from "../markdown.ts";
+import { download } from "../../core/request.ts";
+import { ask } from "../ask.ts";
 import { GatewayTelegramAdapter, markdownV2 } from "./sdk.ts";
 
+type Keyboard = { text?: string; callback_data?: string }[][];
+
 type TgMessage = TelegramMessage & {
-  reply_markup?: { inline_keyboard?: { text?: string; callback_data?: string }[][] };
+  reply_markup?: { inline_keyboard?: Keyboard };
   reply_to_message?: TgMessage;
   new_chat_members?: TelegramUser[];
   left_chat_member?: TelegramUser;
@@ -103,6 +109,10 @@ interface TgFile {
 const MAX_RICH = 32768;
 /** sendMessage text: 1-4096 characters after entities parsing (https://core.telegram.org/bots/api#sendmessage). */
 const MAX_TEXT = 4096;
+/** Up to 100 buttons, and up to 10 KB of markup data, in one message (https://limits.tginfo.me/en); past that Telegram answers REPLY_MARKUP_TOO_LONG (https://github.com/tdlib/telegram-bot-api/blob/5df614c91dab8662cfbb24a501ec89949fdcfebb/telegram-bot-api/Client.cpp#L122-L123). */
+const MAX_BUTTONS = 100;
+const MAX_MARKUP_BYTES = 10_000;
+const ONE_ROW = { buttons: 3, characters: 12 };
 /** message_reaction comes only when allowed_updates names it, and only in chats where the bot is an admin (https://core.telegram.org/bots/api#update). */
 const UPDATES = ["message", "edited_message", "channel_post", "edited_channel_post", "message_reaction", "my_chat_member", "callback_query"];
 const POLL_SECONDS = 50;
@@ -150,6 +160,7 @@ export function createChannel(config: ChannelConfig, _env: ChannelEnv, apiUrl = 
 
 class TelegramChannel implements ChannelAdapter {
   readonly id: string;
+  readonly retriesItself = true;
   readonly #secrets: string;
   readonly #apiUrl: string;
   readonly #requestMs: number;
@@ -184,12 +195,12 @@ class TelegramChannel implements ChannelAdapter {
     const bot = await this.#api<TgBot>("getMe").catch((error: unknown) => {
       // The Bot API answers a bad or unknown token with 401 Unauthorized (https://github.com/tdlib/telegram-bot-api/blob/5df614c91dab8662cfbb24a501ec89949fdcfebb/telegram-bot-api/ClientManager.cpp#L73-L85, https://github.com/tdlib/telegram-bot-api/blob/5df614c91dab8662cfbb24a501ec89949fdcfebb/telegram-bot-api/Client.cpp#L18359-L18363).
       if (error instanceof TelegramError && (error.code === 401 || error.code === 404)) {
-        throw new Error(`Telegram does not know the token in ${this.#secrets} (${error.message}); copy it again from @BotFather`);
+        throw new Error(`Telegram does not know the token in ${this.#secrets} (${error.message}); copy it again from @BotFather`, { cause: error });
       }
       throw error;
     });
     if (!bot.username) throw new Error("Telegram did not say the bot's username");
-    this.#sdk = new GatewayTelegramAdapter(this.#token, { id: bot.id, username: bot.username }, quietLogger(sink.log));
+    this.#sdk = new GatewayTelegramAdapter(this.#token, { id: bot.id, username: bot.username }, quietLogger(sink.log, "telegram sdk"));
     this.#bot = bot;
     this.#sink = sink;
     remember(this.#usernames, bot.username.toLowerCase(), String(bot.id));
@@ -211,6 +222,8 @@ class TelegramChannel implements ChannelAdapter {
   async #poll(sink: ChannelSink, signal: AbortSignal): Promise<void> {
     let offset: number | undefined;
     let failures = 0;
+    let lost: string | undefined;
+    let seconds = POLL_SECONDS;
     const pause = async (message: string, error: unknown) => {
       failures++;
       const retryAfter = error instanceof TelegramError ? error.retryAfter : undefined;
@@ -221,12 +234,16 @@ class TelegramChannel implements ChannelAdapter {
     while (!signal.aborted) {
       let updates: Update[];
       try {
-        const params = { ...(offset === undefined ? {} : { offset }), timeout: POLL_SECONDS, allowed_updates: UPDATES };
+        const params = { ...(offset === undefined ? {} : { offset }), timeout: seconds, allowed_updates: UPDATES };
         updates = await this.#api<Update[]>("getUpdates", params, { ms: (POLL_SECONDS + 15) * 1000 });
       } catch (error) {
         if (signal.aborted) return;
         const conflict = error instanceof TelegramError && error.code === 409;
-        await pause(conflict ? "another process gets this bot's updates with the same token, and only one can: stop it, or give this bot its own token" : "getting updates failed", error);
+        const problem = conflict ? "another process gets this bot's updates with the same token, and only one can: stop it, or give this bot its own token" : (error as Error).message;
+        if (problem !== lost) sink.connection({ state: "dropped", reason: problem });
+        lost = problem;
+        seconds = conflict ? POLL_SECONDS : 0;
+        await pause(conflict ? problem : "getting updates failed", error);
         continue;
       }
       try {
@@ -242,6 +259,9 @@ class TelegramChannel implements ChannelAdapter {
           offset = update.update_id + 1;
         }
         failures = 0;
+        seconds = POLL_SECONDS;
+        if (lost !== undefined) sink.connection({ state: "back", replayed: true });
+        lost = undefined;
       } catch (error) {
         if (signal.aborted) return;
         await pause("update not stored; Telegram gives it again with the next poll", error);
@@ -254,21 +274,34 @@ class TelegramChannel implements ChannelAdapter {
       sink.log("button press not answered", { error: error instanceof Error ? error.message : String(error) }),
     );
     if (first && query.message) {
-      const message = query.message;
-      const label = buttonLabel(query);
-      const name = fullName(query.from) || (query.from.username ? `@${query.from.username}` : String(query.from.id));
-      const keyboard = message.reply_markup?.inline_keyboard ?? [];
-      const kept = keyboard.map((row) => row.filter((button) => onceId(button.callback_data) === undefined)).filter((row) => row.length);
-      const answer = { text: `✓ ${label} — ${name}`, style: "primary", disabled: {} };
-      if (label !== undefined) kept.push([answer]);
-      void this.call("editMessageReplyMarkup", { chat_id: message.chat.id, message_id: message.message_id, reply_markup: { inline_keyboard: kept } }).catch((error: unknown) =>
+      void this.#mark(query, query.message).catch((error: unknown) =>
         sink.log("one-shot keyboard not cleared", { error: error instanceof Error ? error.message : String(error) }),
       );
     }
   }
 
-  /** Telegram keeps an update that was not received for up to 24 hours (https://core.telegram.org/bots/api#getting-updates). */
-  async backfill(): Promise<void> {}
+  async #mark(query: NonNullable<Update["callback_query"]>, message: TgMessage): Promise<void> {
+    const keyboard = await this.#keyboardOf(query);
+    const label = labelIn(keyboard, query.data);
+    const name = fullName(query.from) || (query.from.username ? `@${query.from.username}` : String(query.from.id));
+    const kept = keyboard.map((row) => row.filter((button) => onceId(button.callback_data) === undefined)).filter((row) => row.length);
+    const answer = { text: `✓ ${label} — ${name}`, style: "primary", disabled: {} };
+    if (label !== undefined) kept.push([answer]);
+    await this.call("editMessageReplyMarkup", { chat_id: message.chat.id, message_id: message.message_id, reply_markup: { inline_keyboard: kept } });
+  }
+
+  /**
+   * A callback query's message can be an InaccessibleMessage, with no keyboard (https://core.telegram.org/bots/api#inaccessiblemessage);
+   * the bot's own message in the log still has it.
+   */
+  async #keyboardOf(query: NonNullable<Update["callback_query"]>): Promise<Keyboard> {
+    const m = query.message;
+    const shown = m?.reply_markup?.inline_keyboard ?? [];
+    if (!m || !this.#sink || query.data === undefined || labelIn(shown, query.data) !== undefined) return shown;
+    const own = await this.#sink.logged(this.message(String(m.chat.id), m.message_id), "own").catch(() => []);
+    const logged = own.map((raw) => (raw as TgMessage | null)?.reply_markup?.inline_keyboard ?? []);
+    return logged.find((keyboard) => labelIn(keyboard, query.data) !== undefined) ?? shown;
+  }
 
   owns(address: Address): boolean {
     return address.startsWith(`${this.id}:`);
@@ -313,8 +346,23 @@ class TelegramChannel implements ChannelAdapter {
     if (edited) return [this.#message("edit", edited)];
     if (raw.message_reaction) return this.#reactions(raw.message_reaction);
     if (raw.my_chat_member) return this.#membership(raw.my_chat_member);
-    if (raw.callback_query) return [this.#interaction(raw.callback_query, receivedAt)];
-    return [];
+    if (raw.callback_query) return [await this.#interaction(raw.callback_query, receivedAt)];
+    const [name = "update", update] = Object.entries(raw).find(([key]) => key !== "update_id") ?? [];
+    return [this.#other("other", name, update, receivedAt)];
+  }
+
+  #other(kind: "other" | "state", name: string, update: any, receivedAt: number): Happening {
+    const chat: TelegramChat | undefined = update?.chat;
+    const by: TelegramUser | undefined = update?.from ?? update?.user;
+    return {
+      kind,
+      at: typeof update?.date === "number" ? update.date * 1000 : receivedAt,
+      ...(chat ? { place: this.#place(chat) } : {}),
+      ...(by ? { person: this.#person(by) } : {}),
+      fromMe: by?.id === this.#bot!.id,
+      text: name,
+      raw: update,
+    };
   }
 
   #posted(m: TgMessage): Happening[] {
@@ -512,7 +560,7 @@ class TelegramChannel implements ChannelAdapter {
   #membership(update: NonNullable<Update["my_chat_member"]>): Happening[] {
     const was = isMember(update.old_chat_member);
     const is = isMember(update.new_chat_member);
-    if (was === is) return [];
+    if (was === is) return [this.#other("state", "my_chat_member", update, update.date * 1000)];
     return [this.#member(is ? "join" : "leave", update.chat, update.new_chat_member.user, update.from, update.date * 1000, update)];
   }
 
@@ -530,11 +578,11 @@ class TelegramChannel implements ChannelAdapter {
     };
   }
 
-  #interaction(query: NonNullable<Update["callback_query"]>, at: number): Happening {
+  async #interaction(query: NonNullable<Update["callback_query"]>, at: number): Promise<Happening> {
     const m = query.message;
     if (m) this.#learnTopics(m);
     const thread = m ? this.#threadOf(m) : undefined;
-    const label = buttonLabel(query);
+    const label = labelIn(await this.#keyboardOf(query), query.data);
     const data = onceId(query.data) ?? query.data;
     const button = `button${label !== undefined ? ` "${label}"` : ""} (callback_data ${data ?? "none"})`;
     return {
@@ -577,16 +625,23 @@ class TelegramChannel implements ChannelAdapter {
     return tooLong(richLength(this.#outgoing(text)), MAX_RICH);
   }
 
-  async send(to: Address, text: string, sendId: string): Promise<SentMessage> {
-    const target = await this.#target(to);
+  buttons(_to: Address, _text: string, choices: Choices): true | string {
+    if (choices.length > MAX_BUTTONS) return `Telegram shows at most ${MAX_BUTTONS} buttons under a message`;
+    const bytes = Buffer.byteLength(JSON.stringify(keyboard(choices)));
+    return bytes > MAX_MARKUP_BYTES ? `Telegram takes at most ${MAX_MARKUP_BYTES / 1000} KB of buttons under a message, and these come to ${(bytes / 1000).toFixed(1)} KB` : true;
+  }
+
+  async send(to: Address, text: string, sendId: string, _line?: AutomaticLine, choices?: Choices): Promise<SentMessage> {
+    const target = await beforePost(() => this.#target(to));
     await this.#lookUp(text, target.chat);
     const markdown = this.#outgoing(text);
     const refused = tooLong(richLength(markdown), MAX_RICH);
-    if (refused) throw new Error(refused);
+    if (refused) throw new NotSent(refused);
     const params = {
       chat_id: target.chat,
       ...inTopic(target.topic),
       ...(target.reply ? { reply_parameters: { message_id: target.reply, ...(target.anyway ? { allow_sending_without_reply: true } : {}) } } : {}),
+      ...(choices ? { reply_markup: keyboard(choices) } : {}),
     };
     await this.#sink?.sending(this.place(target.chat));
     let sent: TgMessage;
@@ -599,10 +654,10 @@ class TelegramChannel implements ChannelAdapter {
       }
     } catch (error) {
       if (error instanceof TelegramError && "user" in this.#parse(to) && (error.code === 403 || /chat not found/i.test(error.description))) {
-        throw new Error(`${error.message}. A bot can write to a person only after they started a chat with it: they open the bot in Telegram and press Start.`);
+        throw new NotSent(`${error.message}. A bot can write to a person only after they started a chat with it: they open the bot in Telegram and press Start.`);
       }
       if (error instanceof TelegramError && target.reply && /repl(y|ied)\b.*not found/i.test(error.description)) {
-        throw new Error(`${error.message}. The message ${to} is gone; send to its place (${this.place(target.chat)}) or to its topic instead.`);
+        throw new NotSent(`${error.message}. The message ${to} is gone; send to its place (${this.place(target.chat)}) or to its topic instead.`);
       }
       throw error;
     }
@@ -613,7 +668,7 @@ class TelegramChannel implements ChannelAdapter {
   async #sendPlain(params: Record<string, unknown>, markdown: string, why: TelegramError): Promise<TgMessage> {
     const check = (length: number) => {
       if (length <= MAX_TEXT) return;
-      throw new Error(
+      throw new NotSent(
         `This chat does not take rich messages (${why.message}), so the text goes as a plain message, and Telegram allows at most ${MAX_TEXT} characters in one of those; this one has ${length}. Send it in parts.`,
       );
     };
@@ -641,11 +696,6 @@ class TelegramChannel implements ChannelAdapter {
       await this.#api("sendChatAction", { chat_id: target.chat, action: "typing", ...inTopic(target.topic) }, { retry: false });
     },
   };
-
-  /** The Bot API has no method to get a message by its chat and message ID (https://github.com/tdlib/telegram-bot-api/issues/62). */
-  async findSent(): Promise<SentMessage | undefined> {
-    return undefined;
-  }
 
   /**
    * allow_sending_without_reply sends even when the message replied to is not found, and is always False for a reply in
@@ -749,7 +799,7 @@ class TelegramChannel implements ChannelAdapter {
       // edit_date is in Unix time, whole seconds, so two edits in one second have the same one (https://core.telegram.org/bots/api#message).
       const edit = m.edit_date ? `:${m.edit_date}:${createHash("sha256").update(JSON.stringify(m)).digest("hex").slice(0, 16)}` : "";
       const eventId = `call:${m.chat.id}:${m.message_id}${edit}`;
-      await this.#sink?.receive(eventId, { sent: m } satisfies Raw).catch((error: unknown) => this.#sink?.log("sent message not stored", { method, event: eventId, error: String(error) }));
+      await this.#sink?.store(eventId, { sent: m } satisfies Raw).catch((error: unknown) => this.#sink?.log("sent message not stored", { method, event: eventId, error: String(error) }));
     }
     return result;
   }
@@ -763,7 +813,7 @@ class TelegramChannel implements ChannelAdapter {
     if (!id) throw new Error(`not a Telegram file URL: ${file.url}`);
     const info = await this.#api<{ file_path?: string }>("getFile", { file_id: id }, { signal });
     if (!info.file_path) throw new Error("Telegram gave no path for the file");
-    const response = await fetch(`${this.#apiUrl}/file/bot${this.#token}/${info.file_path}`, { signal });
+    const response = await download("Telegram's file host", `${this.#apiUrl}/file/bot${this.#token}/${info.file_path}`, this.#requestMs, { signal });
     if (!response.ok || !response.body) throw new Error(`Telegram's file host answered ${response.status} ${response.statusText}`);
     return Readable.fromWeb(response.body as WebReadableStream<Uint8Array>);
   }
@@ -773,22 +823,16 @@ class TelegramChannel implements ChannelAdapter {
     params: Record<string, unknown> | FormData = {},
     { signal: caller, retry = true, ms = this.#requestMs }: { signal?: AbortSignal; retry?: boolean; ms?: number } = {},
   ): Promise<T> {
-    if (!this.#token) throw new Error(`channel ${this.id} is not started`);
+    if (!this.#token) throw new NotSent(`channel ${this.id} is not started`);
     const json = !(params instanceof FormData);
     const total = ms + (json ? 0 : Math.ceil(formSize(params) * UPLOAD_MS_PER_BYTE));
     const deadline = Date.now() + total;
-    const timeout = AbortSignal.timeout(total);
-    const stopping = this.#stopping.signal;
-    const signal = AbortSignal.any([timeout, stopping, ...(caller ? [caller] : [])]);
-    let reached = false;
-    try {
+    return ask({ platform: "Telegram", what: method, changes: !method.startsWith("get"), ms: total, channel: this.id, stopping: this.#stopping.signal, signal: caller }, async ({ signal, send, again, unclear }) => {
       for (let attempt = 1; ; attempt++) {
-        reached = true;
-        const response = await fetch(`${this.#apiUrl}/bot${this.#token}/${method}`, {
+        const response = await send(`${this.#apiUrl}/bot${this.#token}/${method}`, {
           method: "POST",
           ...(json ? { headers: { "content-type": "application/json" } } : {}),
           body: json ? JSON.stringify(params) : params,
-          signal,
         });
         const data = (await response.json().catch((error: unknown) => {
           if (signal.aborted) throw error;
@@ -800,26 +844,21 @@ class TelegramChannel implements ChannelAdapter {
           error_code?: number;
           parameters?: { retry_after?: number; migrate_to_chat_id?: number };
         };
-        reached = false;
         if (data.ok) return data.result as T;
         // A group that became a supergroup: its new ID is in parameters.migrate_to_chat_id (https://core.telegram.org/bots/api#responseparameters).
         const moved = data.parameters?.migrate_to_chat_id;
         const description = (data.description ?? `HTTP ${response.status}`) + (moved !== undefined ? `; its new address is ${this.place(String(moved))}` : "");
         const error = new TelegramError(method, data.error_code ?? response.status, description, data.parameters?.retry_after);
-        if (!retry || error.code !== 429 || error.retryAfter === undefined || error.retryAfter > 60 || attempt === 3 || Date.now() + error.retryAfter * 1000 > deadline) throw error;
-        await wait(error.retryAfter * 1000, undefined, { signal });
+        if (!retry || error.code !== 429 || error.retryAfter === undefined || error.retryAfter > 60 || attempt === 3 || Date.now() + error.retryAfter * 1000 > deadline) {
+          throw error.code >= 400 && error.code < 500 ? error : unclear(error);
+        }
+        await again(error.retryAfter * 1000);
       }
-    } catch (error) {
-      if (error instanceof TelegramError || caller?.aborted) throw error;
-      // fetch rejects with TypeError "fetch failed" and the network error as its cause (https://github.com/nodejs/undici/blob/v7.30.1/lib/web/fetch/index.js#L237).
-      if (!timeout.aborted && !stopping.aborted) throw new Error(`Telegram ${method}: ${String((error as { cause?: unknown }).cause ?? error)}`);
-      const why = timeout.aborted ? `Telegram ${method}: no answer within ${Math.ceil(total / 1000)} s` : `channel ${this.id} stopped`;
-      throw new Error(reached && !method.startsWith("get") ? `${why}; it may have gone through (a message may have been sent), so it was not sent again` : why, { cause: error });
-    }
+    });
   }
 }
 
-class TelegramError extends Error {
+class TelegramError extends NotSent {
   readonly code: number;
   readonly description: string;
   readonly retryAfter: number | undefined;
@@ -840,8 +879,14 @@ function originName(origin: MessageOrigin): string {
   return (origin.sender_user ? fullName(origin.sender_user) : "") || origin.sender_user_name || origin.sender_chat?.title || origin.chat?.title || "";
 }
 
-function buttonLabel(query: NonNullable<Update["callback_query"]>): string | undefined {
-  return query.data === undefined ? undefined : query.message?.reply_markup?.inline_keyboard?.flat().find((button) => button.callback_data === query.data)?.text;
+function labelIn(keyboard: Keyboard, data: string | undefined): string | undefined {
+  return data === undefined ? undefined : keyboard.flat().find((button) => button.callback_data === data)?.text;
+}
+
+function keyboard(choices: Choices): { inline_keyboard: Keyboard } {
+  const buttons = choices.map((text, index) => ({ text, callback_data: choiceId(index) }));
+  const short = choices.length <= ONE_ROW.buttons && Array.from(choices.join("")).length <= ONE_ROW.characters;
+  return { inline_keyboard: short ? [buttons] : buttons.map((button) => [button]) };
 }
 
 function fullName(who: { first_name?: string; last_name?: string }): string {
@@ -988,13 +1033,3 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (map.size > REMEMBER) map.delete(map.keys().next().value!);
 }
 
-function quietLogger(log: ChannelSink["log"]) {
-  const logger = {
-    debug: () => {},
-    info: () => {},
-    warn: (message: string, data?: unknown) => log(`telegram sdk: ${message}`, { data: String(data ?? "") }),
-    error: (message: string, data?: unknown) => log(`telegram sdk: ${message}`, { data: String(data ?? "") }),
-    child: () => logger,
-  };
-  return logger;
-}

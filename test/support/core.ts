@@ -1,9 +1,9 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Clock, Effect } from "effect";
+import { Clock, Effect, type Layer } from "effect";
 import { TestClock } from "effect/testing";
 import { openDatabase } from "../../src/agent/agent.ts";
-import type { Address, AutomaticLine, ChannelAdapter, ChannelSink, Happening, SentMessage } from "../../src/core/channel.ts";
+import type { Address, AutomaticLine, ChannelAdapter, ChannelSink, Happening, MissedMessages, SentMessage } from "../../src/core/channel.ts";
 import type { Judge } from "../../src/core/judge.ts";
 import type { Sql } from "../../src/core/sql.ts";
 import type { PlaceWake, WakeTarget } from "../../src/core/wake.ts";
@@ -99,21 +99,27 @@ export class Recorder {
 export interface CoreOptions {
   readonly settings?: Partial<WakerSettings>;
   readonly judge?: Judge;
+  readonly callJudge?: Judge;
   readonly wakeFrom?: Readonly<Record<string, readonly string[]>>;
   readonly failTimer?: (timer: DueTimer) => boolean;
   readonly holdTimer?: (timer: DueTimer) => Promise<void> | undefined;
+  readonly modelFails?: () => Promise<boolean>;
+  readonly database?: string;
 }
+
+export type Services = Layer.Success<ReturnType<typeof gatewayLayer>>;
 
 export const withCore = <A, E, R>(options: CoreOptions, body: (recorder: Recorder, sql: Sql) => Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     const sql = yield* Effect.acquireRelease(
-      Effect.promise(() => openDatabase(":memory:")),
+      Effect.promise(() => openDatabase(options.database ?? ":memory:")),
       (db) => Effect.promise(() => db.close()),
     );
     const recorder = new Recorder(yield* Clock.Clock);
     const gatewayOptions: GatewayOptions = {
       bot: "coworker",
       judge: () => options.judge,
+      ...(options.callJudge ? { callJudge: () => options.callJudge! } : {}),
       settings: () => ({ ...SETTINGS, ...options.settings }),
       wakeFrom: (channel) => {
         const list = options.wakeFrom?.[channel];
@@ -128,6 +134,7 @@ export const withCore = <A, E, R>(options: CoreOptions, body: (recorder: Recorde
       runCommand: recorder.runCommand,
       startChild: recorder.startChild,
       childWorks: (routine) => recorder.children.some((child) => child.routine === routine && recorder.workingChildren.has(child.id)),
+      ...(options.modelFails ? { modelFails: options.modelFails } : {}),
       filesDir: FILES_DIR,
       print: (message, data) => recorder.prints.push({ message, ...(data ? { data } : {}) }),
     };
@@ -155,7 +162,7 @@ export function message(place: string, text: string, options: { person?: string;
   return {
     kind: "message",
     at: options.at ?? 0,
-    place: { address: `mem:#${place}`, name: place, kind: place.startsWith("dm-") ? "dm" : "channel" },
+    place: { address: `mem:#${place}`, name: place, kind: place.startsWith("dm-") ? "dm" : place.startsWith("call-") ? "call" : "channel" },
     message: `mem:#${place}/${id}`,
     person: { address: `mem:@${options.person ?? "alice"}`, name: options.person ?? "alice" },
     fromMe: options.fromMe ?? false,
@@ -178,13 +185,14 @@ export class MemoryChannel implements ChannelAdapter {
   failBeforeSend = false;
   fetchFile?: ChannelAdapter["fetchFile"];
   checkText?: ChannelAdapter["checkText"];
+  live?: ChannelAdapter["live"];
   sink: ChannelSink | undefined;
   #ids = 0;
 
   async start(sink: ChannelSink): Promise<void> {
     this.sink = sink;
   }
-  async backfill(): Promise<void> {}
+  async backfill(_sink?: ChannelSink, _missed?: MissedMessages): Promise<void> {}
   async stop(): Promise<void> {}
 
   owns(address: Address): boolean {

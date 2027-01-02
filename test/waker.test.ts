@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import { Effect } from "effect";
-import { type JudgeAnswer, type JudgeInput, type JudgeMessage, type JudgeThread, JudgeRefused } from "../src/core/judge.ts";
+import { type JudgeAnswer, type JudgeInput, type JudgeItem, type JudgeMessage, type JudgeThread, JudgeRefused } from "../src/core/judge.ts";
 import type { ChannelSink } from "../src/core/channel.ts";
 import { Channels } from "../src/gateway/channels.ts";
 import { Attachments, FILE_WAIT_MS, MAX_FILE_BYTES } from "../src/gateway/files.ts";
@@ -15,6 +15,7 @@ import { readDefinition } from "../src/bot/definition.ts";
 import { renderPlaceWake } from "../src/bot/prompt.ts";
 import { localMinute } from "../src/core/time.ts";
 import { advance, FILES_DIR, logHappening, MemoryChannel, message, type Recorder, settle, withCore } from "./support/core.ts";
+import { WAIT_MS } from "./support/limits.ts";
 
 const arrive = (place: string, text: string) =>
   Effect.gen(function* () {
@@ -27,7 +28,7 @@ const arrive = (place: string, text: string) =>
 
 const settleUntil = (done: () => boolean) =>
   Effect.gen(function* () {
-    const end = Date.now() + 5_000;
+    const end = Date.now() + WAIT_MS;
     while (!done() && Date.now() < end) yield* settle;
   });
 
@@ -500,6 +501,161 @@ describe("answers to the bot", () => {
   });
 });
 
+describe("events that do not wake the bot, and events Pots has no word for", () => {
+  const status = { used: 1000, window: 200_000, compactAt: 180_000 };
+  const dm = { address: "mem:#dm-ann", name: "Ann", kind: "dm" as const };
+  const ann = { address: "mem:@ann", name: "Ann" };
+  const receipt = (of: Happening, text: string, at: number): Happening => ({ kind: "receipt", at, place: dm, message: of.message!, person: ann, fromMe: false, text });
+  const at = (minute: number) => new Date(2026, 11, 1, 14, minute).getTime();
+
+  it.effect("receipts wake nobody; the next wake shows them beside the bot's own message, and a later one only when a new one came, also a late one", () =>
+    withCore({}, (recorder, sql) =>
+      Effect.gen(function* () {
+        const waker = yield* Waker;
+        waker.setTarget(recorder.target());
+        const own = { ...message("dm-ann", "Can you ship today?", { fromMe: true, at: at(0) }), place: dm };
+        yield* logHappening(own);
+        for (const [text, minute] of [["sent", 0], ["delivered", 1], ["read", 5]] as const) assert.isUndefined(yield* logHappening(receipt(own, text, at(minute))));
+        yield* advance(30_000);
+        assert.strictEqual(recorder.wakes.length, 0);
+        const rows = yield* Effect.promise(() => sql.all("SELECT kind, place, message, person, at, text, wake FROM gw_events WHERE kind = 'receipt' AND text = 'read'"));
+        assert.deepStrictEqual(rows, [{ kind: "receipt", place: dm.address, message: own.message, person: ann.address, at: at(5), text: "read", wake: "log" }]);
+
+        yield* waker.add(yield* logHappening({ ...message("dm-ann", "yes", { person: "ann" }), place: dm }));
+        yield* advance(3_000);
+        yield* waker.add(yield* logHappening({ ...message("dm-ann", "sent it", { person: "ann", at: at(6) }), place: dm }));
+        yield* advance(3_000);
+        assert.strictEqual(recorder.wakes.length, 2);
+        const [first, second] = recorder.wakes.map(({ wake }) => renderPlaceWake(wake, status));
+        assert.match(first!, new RegExp(`- message ${own.message}: sent .*14:00.*, delivered .*14:01.*, read .*14:05.*\n  Text: Can you ship today\\?`));
+        assert.notInclude(second!, "receipts");
+
+        yield* logHappening(receipt(own, "played", at(4)));
+        yield* waker.add(yield* logHappening({ ...message("dm-ann", "ok?", { person: "ann", at: at(6) }), place: dm }));
+        yield* advance(3_000);
+        assert.match(renderPlaceWake(recorder.wakes[2]!.wake, status), /, played .*14:04.*, read .*14:05/);
+      }),
+    ));
+
+  it.effect("a receipt that names a person's own message, as Teams' last read message can, is logged and not shown as the bot's", () =>
+    withCore({}, (recorder, sql) =>
+      Effect.gen(function* () {
+        const waker = yield* Waker;
+        waker.setTarget(recorder.target());
+        const theirs = { ...message("dm-ann", "yes", { person: "ann" }), place: dm };
+        yield* waker.add(yield* logHappening(theirs));
+        yield* advance(3_000);
+        yield* logHappening(receipt(theirs, "read", at(5)));
+        yield* waker.add(yield* logHappening({ ...message("dm-ann", "and the other one?", { person: "ann" }), place: dm }));
+        yield* advance(3_000);
+        assert.strictEqual(recorder.wakes.length, 2);
+        assert.notInclude(renderPlaceWake(recorder.wakes[1]!.wake, status), "receipts");
+        assert.strictEqual((yield* Effect.promise(() => sql.all("SELECT id FROM gw_events WHERE kind = 'receipt'"))).length, 1);
+      }),
+    ));
+
+  it.effect("a message that answers the bot's own shows its receipts in the reply line, once", () =>
+    withCore({}, (recorder) =>
+      Effect.gen(function* () {
+        const waker = yield* Waker;
+        waker.setTarget(recorder.target());
+        const own = { ...message("dm-ann", "Can you ship today?", { fromMe: true, at: at(0) }), place: dm };
+        yield* logHappening(own);
+        yield* logHappening(receipt(own, "read", at(5)));
+        yield* waker.add(yield* logHappening({ ...message("dm-ann", "yes", { person: "ann" }), place: dm, replyTo: own.message }));
+        yield* advance(3_000);
+        const text = renderPlaceWake(recorder.wakes[0]!.wake, status);
+        assert.match(text, new RegExp(`Reply to you, message ${own.message}, read .*14:05.*: Can you ship today\\?`));
+        assert.strictEqual(text.split("14:05").length, 2);
+      }),
+    ));
+
+  it.effect("a change the platform sends unasked is only logged, also with no judge and while the bot works there", () =>
+    withCore({}, (recorder, sql) =>
+      Effect.gen(function* () {
+        (yield* Waker).setTarget(recorder.target());
+        recorder.working.add("mem:#general");
+        const place = { address: "mem:#general", kind: "channel" as const };
+        assert.isUndefined(yield* logHappening({ kind: "state", at: 7, place, fromMe: false, text: "CHANNEL_UPDATE", raw: { topic: "x" } }));
+        yield* advance(30_000);
+        assert.strictEqual(recorder.wakes.length, 0);
+        const rows = yield* Effect.promise(() => sql.all("SELECT kind, place, at, text, raw, wake FROM gw_events"));
+        assert.deepStrictEqual(rows, [{ kind: "state", place: place.address, at: 7, text: "CHANNEL_UPDATE", raw: '{"topic":"x"}', wake: "log" }]);
+      }),
+    ));
+
+  it.effect("an event Pots has no word for goes to the judge and the bot with the platform's name and data for it, and the wake says where the log has them", () => {
+    const inputs: JudgeInput[] = [];
+    const judge = { judge: async (input: JudgeInput) => (inputs.push(input), { related: 1, respond: 1 }) };
+    return withCore({ judge }, (recorder) =>
+      Effect.gen(function* () {
+        const waker = yield* Waker;
+        waker.setTarget(recorder.target());
+        const raw = { file_token: "doc1", comment_id: "7" };
+        const event = yield* logHappening({ kind: "other", at: 0, person: ann, fromMe: false, text: "doc.comment_added", raw });
+        yield* waker.add(event);
+        const long = yield* logHappening({ kind: "other", at: 0, fromMe: false, text: "history", raw: { all: "x".repeat(50_000) } });
+        yield* waker.add(long);
+        yield* advance(3_000);
+        yield* settleUntil(() => recorder.wakes.length === 1);
+        assert.deepInclude(inputs[0]!.events[0]!, { what: "other", author: "Ann", text: "doc.comment_added", data: JSON.stringify(raw) });
+        const text = renderPlaceWake(recorder.wakes[0]!.wake, status);
+        assert.include(text, "other event, Ann (mem:@ann)\n  Text: doc.comment_added");
+        assert.include(text, `Data (raw of event ${event.id} in gw_events): ${JSON.stringify(raw)}`);
+        assert.include(text, `Data (raw of event ${long.id} in gw_events): {"all":"xxx`);
+        assert.include(text, "… (50010 characters in all)");
+        assert.isBelow(text.length, 6_000);
+      }),
+    );
+  });
+});
+
+describe("an event Pots has no word for, in a DM, such as a person opening the chat", () => {
+  const opened: Happening = { ...message("dm-alice", "chat.opened"), kind: "other", message: undefined };
+  const open = Effect.gen(function* () {
+    const event = yield* logHappening(opened);
+    yield* (yield* Waker).add(event);
+    return event;
+  });
+
+  it.effect("goes to the judge, and its no wakes nobody; the person's message wakes the bot at once with the event before it", () => {
+    let asked = 0;
+    return withCore({ judge: { judge: async () => ((asked += 1), { related: 0, respond: 0 }) } }, (recorder) =>
+      Effect.gen(function* () {
+        yield* (yield* Channels).connect([new MemoryChannel()], () => ({}) as ChannelSink);
+        (yield* Waker).setTarget(recorder.target());
+        const event = yield* open;
+        yield* advance(3_000);
+        yield* settleUntil(() => asked === 1);
+        yield* settle;
+        assert.strictEqual(asked, 1);
+        assert.deepStrictEqual(yield* decisions([event!.id]), ["decided"]);
+        assert.deepStrictEqual(recorder.wakes, []);
+
+        yield* open;
+        yield* arrive("dm-alice", "hi");
+        yield* settleUntil(() => recorder.wakes.length === 1);
+        assert.strictEqual(asked, 1);
+        assert.deepStrictEqual(
+          recorder.wakes.map(({ wake, at }) => ({ reason: wake.reason, kinds: wake.events.map((each) => each.kind), at })),
+          [{ reason: "dm", kinds: ["other", "message"], at: 3_000 }],
+        );
+      }),
+    );
+  });
+
+  it.effect("wakes a bot with no judge, as any other event does", () =>
+    withCore({}, (recorder) =>
+      Effect.gen(function* () {
+        yield* (yield* Channels).connect([new MemoryChannel()], () => ({}) as ChannelSink);
+        (yield* Waker).setTarget(recorder.target());
+        yield* open;
+        yield* advance(3_000);
+        assert.deepStrictEqual(recorder.wakes.map(({ wake, at }) => [wake.reason, wake.events[0]!.text, at]), [["heard", "chat.opened", 3_000]]);
+      }),
+    ));
+});
+
 describe("reasons", () => {
   it.effect("a mention, a DM, no judge, and a place the bot works on", () =>
     withCore({}, (recorder) =>
@@ -715,6 +871,66 @@ describe("the judge", () => {
         assert.strictEqual(asked, 2);
         assert.strictEqual(recorder.wakes[0]!.at, 3_000);
         assert.strictEqual(recorder.wakes[0]!.wake.reason, "relevant");
+      }),
+    );
+  });
+
+  const inLongThread = Effect.gen(function* () {
+    const root = { ...message("general", "the plan"), message: "mem:#general/root" };
+    yield* logHappening(root);
+    const inThread = { thread: root.message, threadRoot: root.message };
+    for (let n = 1; n <= 30; n++) yield* logHappening({ ...message("general", `reply ${n} ${"x".repeat(200)}`), ...inThread });
+    const waker = yield* Waker;
+    yield* waker.add(yield* logHappening({ ...message("general", "one more"), ...inThread }));
+    yield* advance(3_000);
+  });
+  const newestOfThread = (input: JudgeInput) => {
+    const pane = input.threadPane!;
+    const texts = pane.replies.map((reply) => (reply as JudgeMessage).text!.split(" x")[0]);
+    const shown = texts.length;
+    return { first: (pane.firstMessage as JudgeMessage).text, notShown: pane.earlierRepliesNotShown, shown, texts, newest: [...Array.from({ length: 30 }, (_, i) => `reply ${i + 1}`), "one more"].slice(-shown) };
+  };
+
+  it.effect("judges a new message in a thread longer than its model takes by the thread's first message, how many replies it leaves out, and the newest", () => {
+    const asked: JudgeInput[] = [];
+    const judge = {
+      judge: async (input: JudgeInput): Promise<JudgeAnswer> => {
+        asked.push(input);
+        if (JSON.stringify(input).length > 4_000) throw new JudgeRefused('System One API error (400): {"detail":{"error_type":"max_tokens_exceeded"}}', true);
+        return { related: 0.1, respond: 0.1 };
+      },
+    };
+    return withCore({ judge }, (recorder) =>
+      Effect.gen(function* () {
+        (yield* Waker).setTarget(recorder.target());
+        yield* inLongThread;
+        assert.strictEqual(recorder.wakes.length, 0);
+        const { first, notShown, shown, texts, newest } = newestOfThread(asked.at(-1)!);
+        assert.strictEqual(first, "the plan");
+        assert.strictEqual(notShown, 31 - shown);
+        assert.deepStrictEqual(texts, newest);
+        assert.isTrue((asked.at(-1)!.threadPane!.replies.at(-1) as JudgeMessage).new);
+      }),
+    );
+  });
+
+  it.effect("is sent at once the thread's first message and as many of its newest replies as its model takes, by the judge's estimate, when the whole thread does not fit", () => {
+    const asked: JudgeInput[] = [];
+    const judge = {
+      fits: async (input: JudgeInput) => JSON.stringify(input).length <= 4_000,
+      judge: async (input: JudgeInput): Promise<JudgeAnswer> => (asked.push(input), { related: 0.9, respond: 0.9 }),
+    };
+    return withCore({ judge }, (recorder) =>
+      Effect.gen(function* () {
+        (yield* Waker).setTarget(recorder.target());
+        yield* inLongThread;
+        assert.strictEqual(asked.length, 1);
+        assert.deepStrictEqual(recorder.wakes[0]!.wake.judged, { related: 0.9, respond: 0.9 });
+        const { first, notShown, shown, texts, newest } = newestOfThread(asked[0]!);
+        assert.strictEqual(first, "the plan");
+        assert.isAbove(shown, 1);
+        assert.strictEqual(notShown, 31 - shown);
+        assert.deepStrictEqual(texts, newest);
       }),
     );
   });
@@ -1067,10 +1283,13 @@ describe("what the judge sees", () => {
           }
           yield* waker.add(yield* logHappening(said("r2", 5_100, "bob", "about B", inThread("B"))));
           yield* advance(3_000);
-          const [edit] = asked[0]!.events;
-          assert.ok(edit!.message, "the event's message is shown");
-          const shown = JSON.stringify(asked[0]!.placeView);
-          assert.include(shown, "Coworker, please check");
+          const { events, placeView, threadPane } = asked[0]!;
+          const text = (item: JudgeItem) => (item as JudgeMessage).text;
+          assert.deepStrictEqual(placeView.map(text), ["topic A", "topic B"]);
+          const replies = (placeView[0] as JudgeMessage).threadReplies?.map((each) => [(each as JudgeMessage).id, text(each)]);
+          assert.deepStrictEqual(replies, [[events[0]!.message, "Coworker, please check"]]);
+          assert.strictEqual(text(threadPane!.firstMessage), "topic B");
+          assert.deepStrictEqual(threadPane!.replies.map(text), ["about B"]);
         }),
       );
     });

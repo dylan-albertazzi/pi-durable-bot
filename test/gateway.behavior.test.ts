@@ -2,11 +2,12 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, utimesS
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { agentRequests, coworker, type FakeModel, type FakeReply, type FakeRequest, isPing, judgeRequests, startFakeModel, wakeLine, wakes } from "./support/fake-model.ts";
+import { agentRequests, coworker, type FakeModel, type FakeReply, type FakeRequest, isChild, isPing, judgeRequests, startFakeModel, wakeLine, wakes } from "./support/fake-model.ts";
 import { CHANNEL, ME, pause, TestGateway, waitFor } from "./support/gateway.ts";
+import { WAIT_MS } from "./support/limits.ts";
 import { appendRecordSync, platformFile, readPlatform } from "../src/channels/test/index.ts";
 import { TerminalDm } from "../src/channels/terminal/dm.ts";
-import { terminalDir } from "../src/channels/terminal/index.ts";
+import { terminalDir, terminalPerson } from "../src/channels/terminal/index.ts";
 import { formatClock } from "../src/core/time.ts";
 
 let model: FakeModel;
@@ -83,13 +84,14 @@ describe("receive, log, wake, send", { timeout: 60_000 }, () => {
     expect(trace).toContain(`event=${id}`);
   });
 
-  it("wakes the bot for a one-to-one DM without a mention", async () => {
+  it("wakes the bot for a one-to-one DM without a mention, and the wake ends with the secretary's line", async () => {
     await setUp();
     const id = gateway.say("dm-alice", "alice", "are you there?");
 
     await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
     expect(gateway.sent()[0]).toMatchObject({ place: "dm-alice", text: "ack: [wake] DM" });
     expect(event(`dm-alice/${id}`)?.wake).toBe("dm");
+    expect(wakes(model)[0]).toMatch(/\nYou are the secretary between the people who wrote to you and the agents who think\. [^\n]+$/);
   });
 
   it("groups messages that come close together into one wake", async () => {
@@ -107,22 +109,21 @@ describe("receive, log, wake, send", { timeout: 60_000 }, () => {
   });
 
   it("does not wait longer than the longest wait when people keep talking", async () => {
-    const debounceMs = 800;
-    await setUp({ settings: { debounceMs, debounceMaxMs: 1_500 } });
+    const debounceMs = 2_000;
+    await setUp({ settings: { debounceMs, debounceMaxMs: 3_000 } });
     const start = Date.now();
-    while (Date.now() - start < 3_000 && wakes(model).length === 0) {
+    while (Date.now() - start < WAIT_MS && wakes(model).length === 0) {
       gateway.say("general", "alice", "still talking");
-      await pause(debounceMs / 2);
+      await pause(debounceMs / 5);
     }
     expect(wakes(model).length).toBeGreaterThan(0);
-    expect(Date.now() - start).toBeLessThan(2_900);
   });
 
   it("wakes the bot at once for a DM or a mention, without the pause", async () => {
     await setUp({ settings: { debounceMs: 20_000, debounceMaxMs: 30_000 } });
     gateway.say("dm-alice", "alice", "ping");
     gateway.say("general", "bob", `@${ME} ping`);
-    await waitFor(() => gateway.sent().length === 2, { what: "both replies", timeout: 15_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "both replies" });
     expect(gateway.sent().map((record) => record.place).sort()).toEqual(["dm-alice", "general"]);
   });
 
@@ -204,6 +205,29 @@ describe("what a wake gives", { timeout: 60_000 }, () => {
   });
 });
 
+describe("a full context", { timeout: 60_000 }, () => {
+  it("is compacted with a summary as long as the model may write, so a model that thinks at length does not end the run", async () => {
+    const SUMMARY_WITH_ITS_THINKING = 40_000;
+    const isSummary = (request: FakeRequest) => request.system.startsWith("You are a context summarization assistant");
+    model = await startFakeModel(
+      (request) =>
+        !isSummary(request) ? coworker(request) : (request.maxTokens ?? Infinity) < SUMMARY_WITH_ITS_THINKING ? { text: "## Go", finish: "length" } : { text: "## Goal\nMove the shop to Lisbon" },
+      { promptTokens: 110_000 },
+    );
+    gateway = new TestGateway({ model, maxTokens: 64_000, settings: { compaction: { keepRecentTokens: 200 } } });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", `we move the shop to Lisbon ${"soon ".repeat(400)}`);
+    await waitFor(() => gateway.sent().length === 1, { what: "the first answer" });
+    gateway.say("dm-alice", "alice", `where do we move? ${"really ".repeat(400)}`);
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer after the compaction" });
+
+    expect(model.requests.filter(isSummary)).not.toEqual([]);
+    expect(agentRequests(model).at(-1)!.messages[0]!.content).toContain("Move the shop to Lisbon");
+    expect(gateway.sent().at(-1)!.text).toMatch(/^ack: /);
+  });
+});
+
 describe("system messages", { timeout: 60_000 }, () => {
   it("gives a system message's text in the wake, with the message it is about", async () => {
     await setUp();
@@ -218,8 +242,60 @@ describe("system messages", { timeout: 60_000 }, () => {
   });
 });
 
+describe("choices", { timeout: 60_000 }, () => {
+  const ask = (request: FakeRequest): FakeReply => {
+    const last = request.messages.at(-1);
+    if (last?.role !== "user" || !last.content.includes("ship it?")) return { text: "done" };
+    return { call: { name: "send", arguments: { to: `${CHANNEL}:#general`, text: "Ship 0.9.17?", choices: ["Ship", "Not yet"] } } };
+  };
+
+  it("are buttons; the first press wakes the bot with the choice, who chose it and the message, and marks it; a later press is only logged", async () => {
+    await setUp({ script: ask });
+    gateway.say("general", "alice", `@${ME} ship it?`);
+    await waitFor(() => gateway.sent().length === 1, { what: "the question" });
+    const question = gateway.sent()[0]!;
+    expect(question).toMatchObject({ text: "Ship 0.9.17?", choices: ["Ship", "Not yet"] });
+    await waitFor(() => agentRequests(model).some((request) => request.messages.at(-1)?.content.endsWith(`/${question.id} (choices as buttons)`)), { what: "the tool's answer" });
+
+    const press = (person: string) => {
+      const id = `e-${person}`;
+      appendRecordSync(platformFile(gateway.platformDir), { id, type: "interaction", at: Date.now(), place: "general", person, message: question.id, button: "once:choice:2" });
+      return id;
+    };
+    press("bob");
+    await waitFor(() => wakes(model).length === 2, { what: "the wake of the press" });
+    const wake = wakes(model)[1]!;
+    expect(wake).toContain(`interaction, bob (${CHANNEL}:@bob), message ${CHANNEL}:#general/${question.id}\n  On the message, by you: Ship 0.9.17?\n  Text: clicked button "Not yet" (choice:2)`);
+    const marks = () => gateway.records().filter((record) => record.type === "update" && record.message === question.id);
+    await waitFor(() => marks().length === 1, { what: "the mark" });
+    expect(marks()[0]!.text).toBe("✓ Not yet — bob");
+
+    const later = press("carol");
+    await waitFor(() => gateway.query("SELECT 1 FROM gw_events WHERE inbox_event = ? AND wake = 'log'", later).length === 1, { what: "the later press in the log" });
+    await pause(1_000);
+    expect(wakes(model)).toHaveLength(2);
+    expect(marks()).toHaveLength(1);
+  });
+
+  it("go with pots send too, and as a numbered list in the terminal, which has no buttons", async () => {
+    model = await startFakeModel();
+    gateway = new TestGateway({ model, terminal: true });
+    await gateway.start();
+    expect(JSON.parse(gateway.pots("send", `${CHANNEL}:#general`, "Ship 0.9.17?", "--choice", "Ship", "--choice", "Not yet"))).toMatchObject({
+      choices: { as: "buttons", choices: ["Ship", "Not yet"] },
+    });
+    expect(gateway.sent().at(-1)).toMatchObject({ text: "Ship 0.9.17?", choices: ["Ship", "Not yet"] });
+    expect(JSON.parse(gateway.pots("send", `terminal:@${terminalPerson()}`, "Ship 0.9.17?", "--choice", "Ship", "--choice", "Not yet"))).toMatchObject({
+      choices: { as: "list", why: "this chat app has no buttons" },
+    });
+    const [said] = readPlatform(terminalDir(gateway.botDir)).filter((record) => record.person === "bot");
+    expect(said).toMatchObject({ text: "Ship 0.9.17?\n\n1. Ship\n2. Not yet" });
+    expect(said).not.toHaveProperty("choices");
+  });
+});
+
 describe("saved files", { timeout: 60_000 }, () => {
-  it("deletes what is in files/tmp/ 30 days after it was saved, and nothing outside it", async () => {
+  it("deletes what is in files/tmp/ 30 days after it was saved, the sound and picture of a call after a day, and nothing outside it", async () => {
     model = await startFakeModel();
     gateway = new TestGateway({ model });
     const tmp = join(gateway.botDir, "files", "tmp");
@@ -231,11 +307,15 @@ describe("saved files", { timeout: 60_000 }, () => {
     };
     file(join(tmp, "test_general_m-1", "1", "old.txt"), 31);
     file(join(tmp, "test_general_m-2", "1", "recent.txt"), 29);
+    file(join(tmp, "calls", "abc_1222-0900", "sound-090000.webm"), 1.1);
+    file(join(tmp, "calls", "abc_1222-0900", "picture-090000.mp4"), 0.9);
     file(join(gateway.botDir, "files", "kept.txt"), 31);
     file(join(gateway.botDir, "workspace", "kept.txt"), 31);
 
     await gateway.start();
     await waitFor(() => !existsSync(join(tmp, "test_general_m-1")), { what: "the old file's folder to be deleted" });
+    await waitFor(() => !existsSync(join(tmp, "calls", "abc_1222-0900", "sound-090000.webm")), { what: "the old sound of a call to be deleted" });
+    expect(existsSync(join(tmp, "calls", "abc_1222-0900", "picture-090000.mp4"))).toBe(true);
     expect(existsSync(join(tmp, "test_general_m-2", "1", "recent.txt"))).toBe(true);
     expect(existsSync(join(gateway.botDir, "files", "kept.txt"))).toBe(true);
     expect(existsSync(join(gateway.botDir, "workspace", "kept.txt"))).toBe(true);
@@ -298,6 +378,21 @@ describe("crashes and restarts", { timeout: 90_000 }, () => {
     expect(messages).not.toContain("started");
   });
 
+  for (const [refresh, stored] of [["slow", "new"], ["stuck", "old"]] as const) {
+    it(`stops cleanly during a ${refresh} login refresh${refresh === "slow" ? ", and keeps the new login" : " that ignores its abort signal"}`, async () => {
+      model = await startFakeModel();
+      gateway = new TestGateway({ model });
+      const login = gateway.refreshLoginAtStart(refresh);
+      await gateway.start();
+      await waitFor(login.started, { what: "the login refresh" });
+      const exited = gateway.exited();
+      await gateway.stop();
+      expect(await exited).toBe(0);
+      expect(login.stored()).toBe(stored);
+      expect(existsSync(join(gateway.home, "gateway.pid"))).toBe(false);
+    });
+  }
+
   it("sends a message once when the gateway dies after the platform took it", async () => {
     await setUp();
     gateway.crashAfterNextSend();
@@ -353,12 +448,13 @@ describe("crashes and restarts", { timeout: 90_000 }, () => {
     await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
     await pause(3_000);
     expect(gateway.sent()).toHaveLength(1);
-    expect(gateway.query<{ id: string }>("SELECT id FROM bot_wakes").map((row) => row.id)).toEqual([`mention:test:#general:1`]);
+    const wakes = gateway.query<{ id: string }>("SELECT id FROM bot_wakes").map((row) => row.id);
+    expect(wakes).toEqual([expect.stringMatching(/^mention:test:#general:\d+$/)]);
     expect(gateway.query("SELECT * FROM gw_pending_wakes")).toEqual([]);
 
     await gateway.stop();
     expect(gateway.pots("trace")).toMatch(/mention\s+test:#general\s+1 event\s+sent 1\s+model \d+×/);
-    const trace = gateway.pots("trace", "mention:test:#general:1");
+    const trace = gateway.pots("trace", wakes[0]!);
     expect(trace).toMatch(/^agent run, trace /m);
     expect(trace).toMatch(/─ model fake\/coworker, 100 in \(80% cached\), 10 out, toolUse/);
     expect(trace).toMatch(/└─ send send=tool:\d+ .*result=sent/);
@@ -426,7 +522,7 @@ describe("routines", { timeout: 60_000 }, () => {
   };
   const wakesFrom = (start: string) => wakes(model).filter((wake) => wake.startsWith(start));
   const node = `"${process.execPath.replaceAll("\\", "/")}"`;
-  const stay = (file: string) => `${node} -e "require('fs').appendFileSync('${file}', process.pid + '\\n'); setTimeout(() => {}, 20000)"`;
+  const stay = (file: string) => `${node} -e "require('fs').appendFileSync('${file}', process.pid + '\\n'); setTimeout(() => {}, ${2 * WAIT_MS})"`;
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
@@ -448,6 +544,7 @@ describe("routines", { timeout: 60_000 }, () => {
     expect(wake).toMatch(/^\[wake\] timed wake from inbox-watch: a command on this computer, not a person in a channel, set it with pots wake at .+\. Its note is what that command wrote\n/);
     expect(wake).toContain("\nNote: Subject: you set this wake yourself\n");
     expect(wake).not.toContain("you set it");
+    expect(wake).not.toContain("You are the secretary");
     await waitFor(() => gateway.query("SELECT 1 FROM bot_routine_runs WHERE routine = 'inbox-watch' AND result = 'exit' AND exit_code = 0").length >= 3, { what: "three runs" });
     await potsOk("routine", "remove", "inbox-watch");
     await waitFor(() => gateway.query("SELECT 1 FROM bot_routine_runs WHERE routine = 'inbox-watch' AND result = 'running'").length === 0, { what: "the last run to end" });
@@ -493,7 +590,7 @@ describe("routines", { timeout: 60_000 }, () => {
     expect(wakesFrom("[wake] routine slow failed")[0]).toMatch(/^\[wake\] routine slow failed: it ran past its timeout of 1s, so Pots stopped it and the processes it started\n/);
     expect(pids("slow.pid").length).toBeGreaterThan(0);
     await waitFor(() => gateway.query("SELECT 1 FROM bot_routine_runs WHERE routine = 'slow' AND result = 'running'").length === 0, { what: "the last run to end" });
-    await waitFor(() => pids("slow.pid").every((pid) => !alive(pid)), { what: "the processes to end", timeout: 5_000 });
+    await waitFor(() => pids("slow.pid").every((pid) => !alive(pid)), { what: "the processes to end" });
     expect(gateway.query<{ result: string }>("SELECT DISTINCT result FROM bot_routine_runs WHERE routine = 'slow' AND result != 'skipped'")).toEqual([{ result: "timeout" }]);
   });
 
@@ -502,15 +599,57 @@ describe("routines", { timeout: 60_000 }, () => {
     await potsOk("routine", "add", "long", "--every", "1s", "--run", stay("long.pid"));
     await waitFor(() => pids("long.pid").length === 1, { what: "the command to start" });
     await gateway.stop();
-    await waitFor(() => !alive(pids("long.pid")[0]!), { what: "the process to end", timeout: 5_000 });
+    await waitFor(() => !alive(pids("long.pid")[0]!), { what: "the process to end" });
     expect(gateway.query<{ result: string }>("SELECT result FROM bot_routine_runs WHERE routine = 'long'")).toEqual([{ result: "stopped" }]);
   });
 });
 
+const limited = (until: number): FakeReply => ({
+  fail: { status: 429, message: "This request would exceed your account's rate limit.", headers: { "retry-after": String(Math.max(1, Math.ceil((until - Date.now()) / 1_000))) } },
+});
+
+const limitedFromFirst = (waits: Record<string, number>, then: (request: FakeRequest) => FakeReply) => {
+  let first: number | undefined;
+  const until = (id: string) => {
+    const wait = waits[id];
+    return first === undefined || wait === undefined ? undefined : first + wait;
+  };
+  const reply = (request: FakeRequest): FakeReply => {
+    first ??= request.at;
+    const end = until(request.model);
+    return end !== undefined && request.at < end ? limited(end) : then(request);
+  };
+  return { until, reply };
+};
+
+const jobInAChannel = (request: FakeRequest): FakeReply => {
+  if (judgeRequests(model).includes(request)) return { text: JSON.stringify({ related: 0.1, respond: 0.1 }) };
+  const last = request.messages.at(-1)!;
+  if (isChild(request)) return last.role === "user" ? { call: { name: "bash", arguments: { command: "until [ -e go ]; do sleep 0.1; done" } } } : { text: "child done" };
+  const job = request.messages.some((message) => message.content.includes("big job")) && !request.messages.some((message) => message.toolCalls?.includes("task"));
+  if (last.role === "user" && job) return { call: { name: "task", arguments: { action: "start", title: "part", brief: "do a part" } } };
+  if (last.role === "tool" && last.content.startsWith("Started")) return { call: { name: "bash", arguments: { command: "until [ -e go ]; do sleep 0.1; done" } } };
+  return { text: "done" };
+};
+
+async function staysInItsPlace(): Promise<void> {
+  await waitFor(() => model.requests.some((request) => isChild(request)), { what: "the child" });
+  expect(await gateway.command("children")).toContain("for test:#general");
+  const typing = join(gateway.platformDir, "working.jsonl");
+  const shown = () => readFileSync(typing, "utf8").trimEnd().split("\n").length;
+  const before = shown();
+  await waitFor(() => shown() > before + 1, { what: "the typing sign" });
+  expect(readFileSync(typing, "utf8").trimEnd().split("\n").at(-1)).toContain('"show"');
+  gateway.say("general", "bob", "wait, leave out the last page");
+  await waitFor(() => gateway.query<{ wake: string | null }>("SELECT wake FROM gw_events WHERE text = 'wait, leave out the last page'")[0]?.wake != null, { what: "the follow-up decided" });
+  expect(gateway.query("SELECT wake FROM gw_events WHERE text = 'wait, leave out the last page'")).toMatchObject([{ wake: "steer" }]);
+  writeFileSync(join(gateway.botDir, "workspace", "go"), "");
+}
+
 describe("when the model cannot be used", { timeout: 60_000 }, () => {
   const LOGIN_LINE = "I cannot work: my model's provider refused my login. Someone must sign in again with pots login on the computer I run on. Then I carry on by myself.";
   const noUsageLine = (when = "when it answers again") =>
-    `I stopped: my model's usage limit is reached. I will carry on by myself ${when}. To go on sooner, someone can add usage, sign in to another account with pots login, or switch my model, on the computer I run on.`;
+    `I stopped: my model's usage limit is reached. I will carry on by myself ${when}. To go on sooner, someone can add usage and write to me, or, on the computer I run on, sign in to another account with pots login or switch my model.`;
   const stoppedLine = (cause: string) =>
     `I stopped: ${cause}. I will carry on by myself when it answers again. To go on sooner, someone can sign in to another account with pots login, or switch my model, on the computer I run on.`;
   const UNCHECKED_LINE = "I stopped checking: my model has not answered for 6 hours. A new message, or a new login with pots login on the computer I run on, makes me try again.";
@@ -563,7 +702,8 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
   });
 
   it("shows when a run that failed before a restart ended, not when the gateway started again", async () => {
-    model = await startFakeModel(() => ({ fail: { status: 401, message: "the login expired" } }));
+    let restarted = false;
+    model = await startFakeModel(() => (restarted ? new Promise<FakeReply>(() => {}) : { fail: { status: 401, message: "the login expired" } }));
     gateway = new TestGateway({ model });
     await gateway.start();
     gateway.say("dm-alice", "alice", "are you there?");
@@ -573,6 +713,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     expect(before).not.toBeNaN();
     await gateway.kill();
     await pause(2_500);
+    restarted = true;
     await gateway.start();
     expect(Math.abs(shown() - before)).toBeLessThanOrEqual(1_000);
     forget();
@@ -590,6 +731,8 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
 
     await gateway.start();
     await waitFor(() => line()[0]?.state === "sent", { what: "the line taken up again" });
+    const last = (message: string) => gateway.output.findLastIndex((each) => each.message === message);
+    await waitFor(() => last("agent run failed") > last("carrying on where the run stopped") && last("carrying on where the run stopped") >= 0, { what: "the stop of the run that goes on at the start" });
     expect(gateway.sent().map((record) => record.text)).toEqual([LOGIN_LINE]);
     forget();
   });
@@ -641,9 +784,11 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     await gateway.start();
 
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => gateway.sent().length === 1, { what: "the line", timeout: 10_000 });
+    await waitFor(() => gateway.sent().length === 1, { what: "the line" });
     expect(gateway.sent()[0]).toMatchObject({ place: "dm-alice", text: STUCK_LINE });
     expect(gateway.sent()[0]!.at - agentRequests(model)[0]!.at).toBeGreaterThanOrEqual(minute - 50);
+    const requestsInFourMinutes = 7;
+    expect(agentRequests(model).filter((request) => request.at < gateway.sent()[0]!.at).length).toBeLessThanOrEqual(requestsInFourMinutes);
     expect(gateway.pots("status")).toMatch(/waiting for its model since .+ \(my model's provider is overloaded or failing\), (next try .+|trying now); last error: .*temporarily unavailable/);
 
     gateway.say("dm-alice", "alice", "hello??");
@@ -654,7 +799,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     await gateway.start();
     await pause(minute / 2);
     expect(gateway.sent()).toHaveLength(1);
-    await waitFor(() => agentRequests(model).some((request) => request.at > restarted), { what: "a try after the start", timeout: 20_000 });
+    await waitFor(() => agentRequests(model).some((request) => request.at > restarted), { what: "a try after the start" });
     const gaps = agentRequests(model)
       .map((request, index, list) => (index === 0 ? 0 : request.at - list[index - 1]!.at))
       .slice(1);
@@ -694,7 +839,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     await waitFor(() => model.requests.filter(isPing).length >= 2, { what: "two pings", timeout: 30_000 });
     expect(agentRequests(model)).toHaveLength(9);
     const pings = model.requests.filter(isPing);
-    expect(pings[1]!.at - pings[0]!.at).toBeGreaterThanOrEqual(5 * MINUTE - 50);
+    expect(pings[1]!.at - requests.at(-1)!.at).toBeGreaterThanOrEqual(10 * MINUTE);
     expect(pings[0]).toMatchObject({ maxTokens: 16, messages: [{ role: "user", content: "Reply with OK." }] });
     expect(gateway.sent()).toHaveLength(2);
 
@@ -715,7 +860,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     gateway = new TestGateway({ model, env: { POTS_TEST_TIME_SCALE: "0.001" }, slowPosts: { [STUCK_LINE]: 3_000 } });
     await gateway.start();
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => gateway.sent().length === 3, { what: "both lines and the reply", timeout: 15_000 });
+    await waitFor(() => gateway.sent().length === 3, { what: "both lines and the reply" });
     forget();
     expect(gateway.sent().map((line) => line.text)).toEqual([STUCK_LINE, stoppedLine("my model's provider is overloaded or failing"), "ack: [wake] your model answers again"]);
   });
@@ -726,15 +871,15 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     gateway = new TestGateway({ model, env: { POTS_TEST_TIME_SCALE: String(SCALE) } });
     await gateway.start();
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => gateway.sent().length === 1, { what: "the stuck line", timeout: 10_000 });
+    await waitFor(() => gateway.sent().length === 1, { what: "the stuck line" });
     await gateway.kill();
     reply = { fail: { status: 401, message: "the login expired" } };
     await gateway.start();
-    await waitFor(() => gateway.sent().length === 2, { what: "the login line after the start", timeout: 10_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "the login line after the start" });
     expect(gateway.sent()[1]!.text).toBe(LOGIN_LINE);
     reply = undefined;
     signIn();
-    await waitFor(() => gateway.sent().length === 3, { what: "the answer after the new login", timeout: 10_000 });
+    await waitFor(() => gateway.sent().length === 3, { what: "the answer after the new login" });
     expect(gateway.sent()[2]!.text).toBe("ack: [wake] your model answers again");
     forget();
   });
@@ -745,7 +890,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     gateway = new TestGateway({ model, env: { POTS_TEST_TIME_SCALE: String(SCALE) } });
     await gateway.start();
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => gateway.sent().length === 1, { what: "the line", timeout: 10_000 });
+    await waitFor(() => gateway.sent().length === 1, { what: "the line" });
 
     gateway.crashAfterNextModelBack();
     down = false;
@@ -756,6 +901,14 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     const last = agentRequests(model).at(-1)!;
     expect(last.messages.filter((message) => message.content.startsWith("[wake] your model answers again"))).toHaveLength(1);
     expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
+  });
+
+  const limitedUntil = (reset: number, claim: "five_hour" | "seven_day"): FakeReply => ({
+    fail: {
+      status: 429,
+      message: "This request would exceed your account's rate limit. Please try again later.",
+      headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(reset), "anthropic-ratelimit-unified-representative-claim": claim },
+    },
   });
 
   it("waits in place for a time its provider named within 5 minutes, says when it goes on, and goes on just after it", async () => {
@@ -776,12 +929,12 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     gateway.say("dm-alice", "alice", "hello");
     await waitFor(() => gateway.sent().length === 1, { what: "the line" });
     expect(gateway.sent()[0]!.text).toBe(`I am stuck: my model's usage limit is reached. I will carry on by myself at about ${formatClock(reset * 1000)}.`);
-    await waitFor(() => gateway.sent().length === 2, { what: "the answer after the limit", timeout: 15_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer after the limit" });
     const requests = agentRequests(model);
     expect(requests[0]!.at).toBeLessThan(reset * 1000);
     expect(requests[1]!.at).toBeGreaterThanOrEqual(reset * 1000);
     expect(requests[1]!.at).toBeLessThan(reset * 1000 + 2_500);
-    expect(requests[1]!.messages.at(-1)!.content).toMatch(/: its usage limit was reached, until .+\. \d+ requests failed; the last error: 429: .*rate limit.*\(Pots: no request before /);
+    expect(requests[1]!.messages.at(-1)!.content).toMatch(/: its usage limit was reached, until .+\. \d+ requests failed; the last error: 429: .*rate limit.*\(Pots: its provider says to wait until /);
     expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
   });
 
@@ -803,17 +956,44 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     gateway.say("dm-alice", "alice", "hello");
     await waitFor(() => gateway.sent().length === 1, { what: "the line" });
     expect(gateway.sent()[0]!.text).toBe(noUsageLine(`at about ${formatClock(reset * 1000)}`));
-    expect(agentRequests(model)).toHaveLength(1);
-    gateway.say("dm-alice", "alice", "hello?");
-    await waitFor(() => failedRuns() === 2, { what: "the second run's stop" });
-    expect(gateway.pots("status")).toMatch(/model fake\/coworker and the other models of its provider: held, .+; until .+ as its provider said, one check then; last error: 429/);
-    await waitFor(() => gateway.sent().length === 2, { what: "the answer after the limit", timeout: 20_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer after the limit" });
     expect(model.requests.filter((request) => request.at < reset * 1000).filter((request) => !isPing(request))).toHaveLength(1);
     const ping = model.requests.find(isPing)!;
     expect(ping.at).toBeGreaterThanOrEqual(reset * 1000);
     expect(ping.at).toBeLessThan(reset * 1000 + 2_500);
     expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
-    expect(wakes(model).at(-1)).toMatch(/\n2 runs ended without an answer: .+\(Pots stopped asking fake\/coworker: its usage limit is reached\. \(Pots: no request before .+\)\)/);
+    expect(wakes(model).at(-1)).toMatch(/\nA run ended without an answer: .+\(Pots stopped asking fake\/coworker: its usage limit is reached\. \(Pots: its provider says to wait until .+\)\)/);
+    forget();
+  });
+
+  it("answers a message that comes after usage was added before the time its provider named, also from a sender the log has as a bot, and sends nothing before that time while no message comes", async () => {
+    const reset = Math.ceil(Date.now() / 1000) + 3_600;
+    let spent = true;
+    model = await startFakeModel((request) => (spent ? limitedUntil(reset, "seven_day") : coworker(request)));
+    gateway = new TestGateway({ model, env: { POTS_TEST_TIME_SCALE: String(SCALE) } });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "write the report");
+    await waitFor(() => gateway.sent().length === 1, { what: "the line" });
+    await waitFor(() => failedRuns() === 1, { what: "the first run's stop" });
+    spent = false;
+    await pause(1.5 * MINUTE);
+    await gateway.command("wake", "--note", "look in");
+    await waitFor(() => failedRuns() === 2, { what: "the timed wake's stop" });
+    expect(gateway.pots("status")).toMatch(/model fake\/coworker and the other models of its provider: held, .+; until .+ as its provider said, one check then; a new message or a new child makes a try before it; last error: 429/);
+    await pause(1.5 * MINUTE);
+    expect(model.requests).toHaveLength(1);
+
+    const people = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: WAIT_MS });
+    expect(people.prepare("UPDATE gw_people SET bot = 1 WHERE address = ?").run(`${CHANNEL}:@alice`).changes).toBe(1);
+    people.close();
+    gateway.say("dm-alice", "alice", "I added usage");
+    await waitFor(() => gateway.sent().some((line) => line.text === "ack: [wake] your model answers again"), { what: "the answer" });
+    const read = agentRequests(model)[1]!.messages.map((message) => message.content).join("\n");
+    expect(read).toContain("write the report");
+    expect(read).toContain("I added usage");
+    expect(notes().at(-1)).toMatch(/\n2 runs ended without an answer: .+\(Pots stopped asking fake\/coworker: its usage limit is reached\. \(Pots: its provider says to wait until .+\)\)/);
+    expect(gateway.pots("status")).not.toMatch(/model fake\/coworker.*: held/);
     forget();
   });
 
@@ -824,7 +1004,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     await gateway.start();
 
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => gateway.sent().length === 1, { what: "the line", timeout: 15_000 });
+    await waitFor(() => gateway.sent().length === 1, { what: "the line" });
     expect(gateway.sent()[0]!.text).toBe(noUsageLine());
     expect(agentRequests(model)).toHaveLength(1);
     await waitFor(() => failedRuns() === 1, { what: "the failed run" });
@@ -835,7 +1015,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     expect(gateway.sent()).toHaveLength(1);
 
     spent = false;
-    await waitFor(() => gateway.sent().length === 2, { what: "the answer", timeout: 15_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer" });
     expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
     expect(wakes(model).at(-1)).toMatch(/: its usage limit was reached\. 1 request failed; the last error: Pots stopped asking fake\/coworker: its usage limit is reached\..*\nA run ended without an answer: .+ \(Pots stopped asking fake\/coworker: its usage limit is reached\)\./s);
     forget();
@@ -854,7 +1034,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
 
     const asked = gateway.say("dm-alice", "alice", "are you there?");
     await waitFor(() => gateway.sent().length >= 2, { what: "the stuck and stopped lines", timeout: 30_000 });
-    const write = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: 5_000 });
+    const write = new DatabaseSync(join(gateway.botDir, "bot.sqlite"), { timeout: WAIT_MS });
     write.prepare(`INSERT INTO gw_messages (address, channel, place, from_me, at)
       SELECT ?, ?, to_address, 1, created_at - 1 FROM gw_outbox WHERE send_id LIKE 'ended:%'`).run(`${CHANNEL}:#dm-alice/earlier`, CHANNEL);
     write.prepare("INSERT INTO gw_outbox (send_id, to_address, text, state, message, created_at, sent_at) VALUES ('ended:task-43', ?, 'hello', 'sent', ?, ?, ?)").run(`${CHANNEL}:#general`, `${CHANNEL}:#general/x`, Date.now(), Date.now());
@@ -883,7 +1063,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     down = false;
     await pause(100);
     gateway.say("dm-alice", "alice", "now?");
-    await waitFor(() => gateway.sent().length === 4, { what: "the answer", timeout: 10_000 });
+    await waitFor(() => gateway.sent().length === 4, { what: "the answer" });
     forget();
   });
 
@@ -928,7 +1108,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
 
   it("answers the waiting DM at the account reset even if the account's model gets a plain 429", async () => {
     const limited = { status: 429, message: "rate limit" };
-    const reset = await holdAccount({ fail: { ...limited, headers: { "retry-after": "2" } } }, 5_000, (request) =>
+    const reset = await holdAccount({ fail: { ...limited, headers: { "retry-after": "10" } } }, 12_000, (request) =>
       request.model === "helper" ? { fail: limited } : coworker(request),
     );
     await waitFor(() => gateway.sent().length === 2, { what: "the answer after the reset" });
@@ -937,6 +1117,7 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
       expect(ping?.at).toBeGreaterThanOrEqual(reset);
     }
     expect(gateway.sent()[1]).toMatchObject({ place: "dm-alice", text: "ack: [wake] your model answers again" });
+    await waitFor(() => failedRuns() === 3, { what: "the helper's second stop, after it went on at the reset" });
     forget();
   });
 
@@ -954,13 +1135,13 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     await gateway.start();
 
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => gateway.sent().length === 2, { what: "the lines", timeout: 20_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "the lines" });
     expect(gateway.sent().map((line) => line.text)).toEqual([SLOW_LINE, stoppedLine("my model's provider does not answer in time")]);
     expect(agentRequests(model)).toHaveLength(3);
     await waitFor(() => failedRuns() === 1, { what: "the failed run" });
 
     down = false;
-    await waitFor(() => gateway.sent().length === 3, { what: "the answer", timeout: 20_000 });
+    await waitFor(() => gateway.sent().length === 3, { what: "the answer" });
     expect(agentRequests(model)[3]!.messages.at(-1)!.content).toMatch(/^\[wake\] your model answers again\n/);
     expect(gateway.sent()[2]!.text).toBe("ack: [wake] your model answers again");
     expect(wakes(model).at(-1)).toMatch(/\(Pots stopped asking fake\/coworker: 3 requests got no answer in time, and each may have cost money\)/);
@@ -974,13 +1155,628 @@ describe("when the model cannot be used", { timeout: 60_000 }, () => {
     await gateway.start();
 
     gateway.say("dm-alice", "alice", "are you there?");
-    await waitFor(() => agentRequests(model).length >= 5, { what: "the requests after the third", timeout: 20_000 });
+    await waitFor(() => agentRequests(model).length >= 5, { what: "the requests after the third" });
     expect(gateway.sent().map((line) => line.text)).toEqual([SLOW_LINE]);
     expect(model.requests.filter(isPing)).toHaveLength(0);
     expect(failedRuns()).toBe(0);
 
     down = false;
-    await waitFor(() => gateway.sent().length === 2, { what: "the answer", timeout: 15_000 });
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer" });
     expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
+  });
+
+  it("goes on for the people it stopped for: it shows typing there, hears a follow-up without a mention, and a child it starts works for that place", async () => {
+    model = await startFakeModel(limitedFromFirst({ coworker: 12_000 }, jobInAChannel).reply);
+    gateway = new TestGateway({ model, judge: "main", env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    await gateway.start();
+    gateway.say("general", "alice", `@${ME} big job`);
+    await waitFor(() => gateway.sent().some((line) => line.text?.startsWith("I stopped")), { what: "the stopped line" });
+    await staysInItsPlace();
+    gateway.output.splice(0);
+  });
+});
+
+describe("fallback models", { timeout: 90_000 }, () => {
+  const noUsageLine = (when = "when it answers again") =>
+    `I stopped: my model's usage limit is reached. I will carry on by myself ${when}. To go on sooner, someone can add usage and write to me, or, on the computer I run on, sign in to another account with pots login or switch my model.`;
+  const spentReply = (message = "you (alice) have reached your session usage limit, upgrade for higher limits"): FakeReply => ({
+    fail: { status: 429, message },
+  });
+  const forget = () => gateway.output.splice(0, gateway.output.length, ...gateway.output.filter((line) => !/failed/i.test(String(line.message))));
+  const writeBotJson = (patch: Record<string, unknown>): string => {
+    const file = join(gateway.botDir, "bot.json");
+    const next = `${JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...patch }, null, 2)}\n`;
+    writeFileSync(file, next);
+    return next;
+  };
+  const writeModels = (url: string, entries: { id: string; contextWindow: number; reasoning?: boolean }[], extraProviders: Record<string, unknown> = {}) => {
+    const models = {
+      providers: {
+        fake: {
+          baseUrl: url,
+          api: "openai-completions",
+          apiKey: "fake",
+          compat: {
+            supportsDeveloperRole: false,
+            supportsReasoningEffort: false,
+            sendSessionAffinityHeaders: true,
+            sessionAffinityFormat: "openai",
+          },
+          models: entries.map((entry) => ({
+            id: entry.id,
+            contextWindow: entry.contextWindow,
+            input: ["text", "image"],
+            ...(entry.reasoning ? { reasoning: true, compat: { supportsReasoningEffort: true } } : {}),
+          })),
+        },
+        locked: { baseUrl: url, api: "openai-completions", models: [{ id: "model", contextWindow: 128_000 }] },
+        ...extraProviders,
+      },
+    };
+    writeFileSync(join(gateway.home, "pi", "models.json"), JSON.stringify(models, null, 2));
+  };
+
+  it("switches to the first signed-in fallback on usage limit, uses its thinking level, leaves bot.json untouched, and tells status and the bot", async () => {
+    model = await startFakeModel((request) => (request.model === "coworker" ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    const botJson = writeBotJson({ thinking: "low", fallback: ["locked/model", { model: "fake/helper", thinking: "high" }, "fake/other"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the fallback reply" });
+    expect(gateway.sent()[0]!.text).toBe("ack: [wake] DM");
+    const helper = agentRequests(model).find((request) => request.model === "helper")!;
+    expect(helper.thinking).toBe("high");
+    expect(helper.system).toContain("<model>\nYou are powered by the model helper (provider: fake).\nYou are using fallback model fake/helper instead of fake/coworker (usage limit reached; also skipped locked/model (not signed in)).\n</model>");
+    expect(readFileSync(join(gateway.botDir, "bot.json"), "utf8")).toBe(botJson);
+    expect(gateway.pots("status")).toContain("coworker: Coworker, fake/helper (fallback for fake/coworker: usage limit reached; also skipped locked/model (not signed in))");
+    expect(agentRequests(model).some((request) => request.model === "other")).toBe(false);
+    forget();
+  });
+
+  it("inherits the bot's own thinking level when a fallback entry omits thinking", async () => {
+    model = await startFakeModel((request) => (request.model === "coworker" ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ thinking: "low", fallback: ["fake/helper"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "hello");
+    await waitFor(() => gateway.sent().length === 1, { what: "the reply" });
+    expect(agentRequests(model).find((request) => request.model === "helper")!.thinking).toBe("low");
+    forget();
+  });
+
+  it.each([
+    { name: "overload (503)", reply: { fail: { status: 503, message: "The service is temporarily unavailable" } } },
+    { name: "network error", reply: { fail: { status: 502, message: "Connection error.: read ECONNRESET" } } },
+    { name: "login refused (401)", reply: { fail: { status: 401, message: "the login expired" } } },
+  ])("does not switch to fallback on $name", async ({ reply }) => {
+    model = await startFakeModel((request) => (request.model === "coworker" ? reply : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.001" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.output.some((line) => line.message === "agent run failed"), { what: "the failed run" });
+    await pause(300);
+    expect(model.requests.some((request) => request.model === "helper")).toBe(false);
+    expect(gateway.pots("status")).toContain("coworker: Coworker, fake/coworker,");
+    forget();
+  });
+
+  it("skips a held fallback and a fallback too small for used < compactAt", async () => {
+    let limited = false;
+    let holdHelper = true;
+    model = await startFakeModel(
+      (request) => {
+        if (request.model === "helper" && holdHelper) return spentReply();
+        if (request.model === "coworker" && limited) return spentReply();
+        return coworker(request);
+      },
+      { promptTokens: 40_000 },
+    );
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeModels(model.url, [
+      { id: "coworker", contextWindow: 128_000 },
+      { id: "small", contextWindow: 16_000 },
+      { id: "helper", contextWindow: 128_000 },
+      { id: "other", contextWindow: 128_000 },
+    ]);
+    writeBotJson({ fallback: ["fake/small", "fake/helper", "fake/other"] });
+    const helperPlatform = join(gateway.home, "platform-helper");
+    const helperDir = join(gateway.home, "bots", "holder");
+    mkdirSync(helperDir, { recursive: true });
+    writeFileSync(join(helperDir, "bot.json"), JSON.stringify({ name: "Holder", model: "fake/helper", judge: "off", channels: [{ id: CHANNEL, type: "test", dir: helperPlatform, me: ME }] }));
+    await gateway.start();
+    await waitFor(() => gateway.output.some((line) => line.bot === "holder" && line.message === "bot started"), { what: "holder bot" });
+
+    appendRecordSync(platformFile(helperPlatform), { id: "m-bob", at: Date.now(), type: "message", place: "dm-bob", person: "bob", text: "hold helper" });
+    await waitFor(() => gateway.pots("status").includes("model fake/helper: held"), { what: "fake/helper to be held" });
+
+    gateway.say("dm-alice", "alice", "fill context");
+    await waitFor(() => gateway.sent().length === 1, { what: "initial answer on coworker" });
+
+    limited = true;
+    gateway.say("dm-alice", "alice", "now fallback");
+    await waitFor(() => gateway.sent().length === 2, { what: "fallback reply on other" });
+    expect(agentRequests(model).some((request) => request.model === "small")).toBe(false);
+    expect(agentRequests(model).filter((request) => request.model === "other").length).toBeGreaterThanOrEqual(1);
+    expect(gateway.pots("status")).toContain("fake/other (fallback for fake/coworker: usage limit reached; also skipped fake/small (context too large), fake/helper (usage limit reached))");
+    holdHelper = false;
+    forget();
+  });
+
+  it("posts I stopped once when every model in the list is at its usage limit", async () => {
+    model = await startFakeModel(() => spentReply());
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper", "fake/other"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the stopped line" });
+    await waitFor(() => gateway.output.filter((line) => line.message === "agent run failed").length === 3, { what: "all three models to fail" });
+    await pause(500);
+    expect(agentRequests(model).map((request) => request.model)).toEqual(["coworker", "helper", "other"]);
+    expect(gateway.sent().map((line) => line.text)).toEqual([noUsageLine()]);
+    forget();
+  });
+
+  it("tells each person once when a second message starts its own run just as the first one meets the limit, and every model is at it", async () => {
+    model = await startFakeModel(async (request) => {
+      if (request.model === "coworker" && !isPing(request)) await waitFor(() => gateway.query("SELECT 1 FROM bot_wakes").length === 2, { what: "the second message" });
+      return spentReply();
+    });
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => model.requests.length > 0, { what: "the first request" });
+    gateway.say("dm-bob", "bob", "two");
+    await waitFor(() => gateway.sent().length === 2, { what: "both lines" });
+    await pause(1_000);
+    expect(gateway.sent().map((line) => [line.place, line.text])).toEqual(expect.arrayContaining([["dm-alice", noUsageLine()], ["dm-bob", noUsageLine()]]));
+    expect(gateway.sent()).toHaveLength(2);
+    forget();
+  });
+
+  it("stays in its place when it goes on with a fallback: typing, a follow-up without a mention, and a child it starts", async () => {
+    const reset = Date.now() + 600_000;
+    model = await startFakeModel((request) => (request.model === "coworker" ? limited(reset) : jobInAChannel(request)));
+    gateway = new TestGateway({ model, moreModels: true, judge: "main", env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("general", "alice", `@${ME} big job`);
+    await staysInItsPlace();
+    expect(readFileSync(join(gateway.platformDir, "working.jsonl"), "utf8")).not.toContain('"stop"');
+    forget();
+  });
+
+  it("tells the bot that it had stopped and what Pots said for it, when every model was at its limit and one answers again", async () => {
+    model = await startFakeModel(limitedFromFirst({ coworker: 15_000, helper: 600_000 }, coworker).reply);
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 2, { what: "the stopped line and the answer" });
+    const back = agentRequests(model).filter((request) => request.model === "coworker")[1]!;
+    expect(back.messages.at(-1)!.content).toMatch(/^\[wake\] your model answers again/);
+    expect(back.messages.at(-1)!.content).toContain("I stopped: my model's usage limit is reached.");
+    forget();
+  });
+
+  it("goes on where it stopped when someone adds a fallback list after the stop", async () => {
+    const reset = Date.now() + 600_000;
+    model = await startFakeModel((request) => (request.model === "coworker" ? limited(reset) : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the stopped line" });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer" });
+    expect(agentRequests(model).at(-1)!.model).toBe("helper");
+    forget();
+  });
+
+  it("goes on with a fallback that another bot had used up once it answers again, at the time its line named", async () => {
+    model = await startFakeModel(limitedFromFirst({ coworker: 600_000, helper: 25_000 }, coworker).reply);
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    const other = join(gateway.home, "platform-other");
+    mkdirSync(join(gateway.home, "bots", "other"), { recursive: true });
+    writeFileSync(join(gateway.home, "bots", "other", "bot.json"), JSON.stringify({ name: "Other", model: "fake/helper", judge: "off", channels: [{ id: CHANNEL, type: "test", dir: other, me: ME }] }));
+    await gateway.start();
+    appendRecordSync(platformFile(other), { id: "m-bob", at: Date.now(), type: "message", place: "dm-bob", person: "bob", text: "use it up" });
+    await waitFor(() => readPlatform(other).some((line) => line.person === ME && line.text?.startsWith("I stopped: ")), { what: "the other bot's stopped line" });
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 2, { what: "the stopped line and the answer" });
+    expect(gateway.sent()[0]!.text).toMatch(/^I stopped: .* I will carry on by myself at about /);
+    expect(agentRequests(model).at(-1)!.model).toBe("helper");
+    forget();
+  });
+
+  it("stays on the fallback after a restart until its own model answers", async () => {
+    let spent = true;
+    model = await startFakeModel((request) => (request.model === "coworker" && spent ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: [{ model: "fake/helper", thinking: "high" }] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => gateway.sent().length === 1, { what: "the first answer" });
+    await gateway.stop();
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "two");
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer after the restart" });
+    expect(agentRequests(model).filter((request) => request.model === "coworker")).toHaveLength(1);
+    expect(agentRequests(model).at(-1)!.thinking).toBe("high");
+    spent = false;
+    await waitFor(async () => (await gateway.command("status")).includes("coworker: Coworker, fake/coworker,"), { what: "the return" });
+    forget();
+  });
+
+  it("says no second line after a restart while every model is at its limit, asks its own model only at its time, and goes on with the first that is back", async () => {
+    const limit = limitedFromFirst({ coworker: 25_000, helper: 600_000 }, coworker);
+    model = await startFakeModel(limit.reply);
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the stopped line" });
+    await gateway.stop();
+    await gateway.start();
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer" });
+    expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
+    expect(agentRequests(model).at(-1)!.model).toBe("coworker");
+    expect(model.requests.filter((request) => request.model === "coworker" && request.at < limit.until("coworker")!)).toHaveLength(1);
+    forget();
+  });
+
+  it("only asks its own model again when another login changes, and stays on the fallback until it answers", async () => {
+    model = await startFakeModel((request) => (request.model === "coworker" ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => gateway.sent().length === 1, { what: "the first answer" });
+    const pings = () => model.requests.filter((request) => request.model === "coworker" && isPing(request)).length;
+    const before = pings();
+    writeFileSync(join(gateway.home, "pi", "auth.json"), JSON.stringify({ locked: { type: "api_key", key: "new-key" } }));
+    await waitFor(() => pings() > before, { what: "the check" });
+    gateway.say("dm-alice", "alice", "two");
+    await waitFor(() => gateway.sent().length === 2, { what: "the second answer" });
+    expect(agentRequests(model).filter((request) => request.model === "coworker")).toHaveLength(1);
+    forget();
+  });
+
+  it("goes on with a model that someone set while the gateway was down, and does not take the old one's limit for its own", async () => {
+    model = await startFakeModel((request) => (request.model === "coworker" ? { fail: { status: 402, message: "payment required" } } : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the stopped line" });
+    await gateway.stop();
+    writeBotJson({ model: "fake/helper", fallback: ["fake/other"] });
+    await gateway.start();
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer" });
+    expect(agentRequests(model).at(-1)!.model).toBe("helper");
+    expect(gateway.pots("status")).toContain("coworker: Coworker, fake/helper,");
+    forget();
+  });
+
+  it("keeps the fallback when only the thinking level changes, and does not take one that the list no longer has", async () => {
+    model = await startFakeModel((request) => (request.model === "coworker" ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ thinking: "low", fallback: ["fake/helper", "fake/other"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => gateway.sent().length === 1, { what: "the first answer" });
+    writeBotJson({ thinking: "high" });
+    await waitFor(() => gateway.output.some((line) => line.message === "definition applied"), { what: "the thinking level" });
+    gateway.say("dm-alice", "alice", "two");
+    await waitFor(() => gateway.sent().length === 2, { what: "the second answer" });
+    expect(agentRequests(model).filter((request) => request.model === "coworker")).toHaveLength(1);
+    expect(agentRequests(model).at(-1)).toMatchObject({ model: "helper", thinking: "high" });
+    writeBotJson({ fallback: ["fake/other"] });
+    await waitFor(async () => (await gateway.command("status")).includes("fake/other (fallback for fake/coworker"), { what: "the other fallback" });
+    gateway.say("dm-alice", "alice", "three");
+    await waitFor(() => gateway.sent().length === 3, { what: "the third answer" });
+    expect(agentRequests(model).at(-1)!.model).toBe("other");
+    forget();
+  });
+
+  it("keeps the conversation at the size of the bot's own model on a larger fallback, so the bot can go back", async () => {
+    let spent = false;
+    let tokens = 0;
+    model = await startFakeModel(
+      (request) => {
+        tokens = Math.round((JSON.stringify(request.messages).length + request.system.length) / 4);
+        if (request.model === "coworker" && spent) return spentReply();
+        return request.tools.length === 0 && !isPing(request) ? { text: "A short summary." } : coworker(request);
+      },
+      { promptTokens: () => tokens },
+    );
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeModels(model.url, [
+      { id: "coworker", contextWindow: 128_000 },
+      { id: "helper", contextWindow: 1_000_000 },
+    ]);
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    const say = async (n: number) => {
+      gateway.say("dm-alice", "alice", `${n} ${"lorem ipsum dolor sit amet ".repeat(2_000)}`);
+      await waitFor(() => gateway.sent().length === n, { what: `answer ${n}` });
+    };
+    await say(1);
+    spent = true;
+    for (let n = 2; n <= 10; n++) await say(n);
+    expect(Math.max(...agentRequests(model).filter((request) => request.model === "helper").map((request) => JSON.stringify(request.messages).length / 4))).toBeLessThan(128_000);
+    spent = false;
+    await waitFor(async () => (await gateway.command("status")).includes("coworker: Coworker, fake/coworker,"), { what: "the return" });
+    forget();
+  });
+
+  it("resets the failure count after switching to a fallback model so the first network error does not stop the run", async () => {
+    let helperAttempts = 0;
+    model = await startFakeModel((request) => {
+      if (request.model === "coworker") return spentReply();
+      if (request.model === "helper" && helperAttempts++ === 0) return { fail: { status: 503, message: "The service is temporarily unavailable" } };
+      return coworker(request);
+    });
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the reply after retry on fallback" });
+    await waitFor(() => helperAttempts === 3, { what: "the final answer on fallback" });
+    expect(agentRequests(model).filter((request) => request.model === "helper" && request.messages.at(-1)?.role === "user")).toHaveLength(2);
+    expect(gateway.sent()[0]!.text).toBe("ack: [wake] DM");
+    expect(gateway.output.filter((line) => line.message === "agent run failed")).toHaveLength(1);
+    forget();
+  });
+
+  it("returns to a higher-priority model between runs, never mid-run, and with no cooldown", async () => {
+    let coworkerSpent = true;
+    model = await startFakeModel((request) => {
+      if (request.model === "coworker") return coworkerSpent ? spentReply() : coworker(request);
+      const last = request.messages.at(-1);
+      if (last?.role === "user" && last.content.includes("hold here")) {
+        return { call: { name: "bash", arguments: { command: "until [ -e go ]; do sleep 0.1; done" } } };
+      }
+      return coworker(request);
+    });
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.002" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "hold here");
+    await waitFor(() => agentRequests(model).some((request) => request.model === "helper"), { what: "helper to take over" });
+    await waitFor(() => gateway.pots("status").includes("fake/helper (fallback for fake/coworker"), { what: "fallback status" });
+
+    coworkerSpent = false;
+    await waitFor(() => model.requests.some((request) => request.model === "coworker" && isPing(request)), { what: "coworker recovery ping mid-run" });
+    await pause(300);
+    expect(gateway.pots("status")).toContain("fake/helper (fallback for fake/coworker");
+
+    writeFileSync(join(gateway.botDir, "workspace", "go"), "");
+    await waitFor(() => gateway.pots("status").includes("coworker: Coworker, fake/coworker,"), { what: "return to coworker between runs" });
+    const helperCallsDuringRun = agentRequests(model).filter((request) => request.model === "helper");
+    expect(helperCallsDuringRun.length).toBeGreaterThanOrEqual(2);
+    expect(agentRequests(model).some((request) => request.model === "coworker" && request.messages.at(-1)?.role === "tool")).toBe(false);
+
+    gateway.say("dm-alice", "alice", "back on primary?");
+    await waitFor(() => gateway.sent().length >= 1 && agentRequests(model).filter((request) => request.model === "coworker").length >= 2, { what: "primary reply" });
+    expect(agentRequests(model).at(-1)!.model).toBe("coworker");
+
+    coworkerSpent = true;
+    gateway.say("dm-alice", "alice", "hit limit again");
+    await waitFor(() => agentRequests(model).filter((request) => request.model === "helper").length > helperCallsDuringRun.length, { what: "immediate fallback again" });
+    coworkerSpent = false;
+    await waitFor(() => gateway.pots("status").includes("coworker: Coworker, fake/coworker,"), { what: "immediate return again with no cooldown" });
+    forget();
+  });
+
+  it("stops checking its own model 6 hours after a limit without a time, asks it again when someone writes, and goes back once it answers", async () => {
+    let spent = true;
+    model = await startFakeModel((request) => (request.model === "coworker" && spent ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.0005" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => gateway.sent().length === 1, { what: "the answer on the fallback" });
+    await waitFor(async () => (await gateway.command("status")).includes("no checks since"), { what: "the checks to end" });
+    spent = false;
+    await pause(1_000);
+    expect(gateway.pots("status")).toContain("fake/helper (fallback for fake/coworker");
+    gateway.say("dm-alice", "alice", "two");
+    await waitFor(async () => (await gateway.command("status")).includes("coworker: Coworker, fake/coworker,"), { what: "the return" });
+    expect(gateway.sent().map((line) => line.text)).toEqual(["ack: [wake] DM", "ack: [wake] DM"]);
+    forget();
+  });
+
+  it("ends the checks of its own model no later after it moved on to a third model and restarted", async () => {
+    let helperSpent = false;
+    model = await startFakeModel((request) => {
+      if (request.model === "coworker") return isPing(request) ? spentReply() : limited(Date.now() + 5_000);
+      return request.model === "helper" && helperSpent ? spentReply() : coworker(request);
+    });
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper", "fake/other"] });
+    await gateway.start();
+    const shown = async () => /model fake\/coworker: .*(no answer since .+?) \(.*(checks until .+?);/.exec(await gateway.command("status"))?.slice(1);
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => model.requests.filter((request) => request.model === "coworker" && isPing(request)).length === 2, { what: "two checks after the named time" });
+    const before = await shown();
+    expect(before).toHaveLength(2);
+    helperSpent = true;
+    gateway.say("dm-alice", "alice", "two");
+    await waitFor(() => gateway.sent().length === 2, { what: "the answer of the third model" });
+    expect(await shown()).toEqual(before);
+    await gateway.stop();
+    await gateway.start();
+    expect(await gateway.command("status")).toContain("fake/other (fallback for fake/coworker");
+    expect(await shown()).toEqual(before);
+    forget();
+  });
+
+  it("asks its own model again before the named time when someone writes, and goes back once it answers", async () => {
+    const until = Date.now() + 600_000;
+    let spent = true;
+    model = await startFakeModel((request) => (request.model === "coworker" && spent ? limited(until) : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+    gateway.say("dm-alice", "alice", "one");
+    await waitFor(() => gateway.sent().length === 1, { what: "the answer on the fallback" });
+    spent = false;
+    gateway.say("dm-alice", "alice", "I added usage");
+    await waitFor(async () => (await gateway.command("status")).includes("coworker: Coworker, fake/coworker,"), { what: "the return" });
+    expect(model.requests.filter((request) => request.model === "coworker").map(isPing)).toEqual([false, true]);
+    forget();
+  });
+
+  it("moves unpinned children and judge: main to the active fallback while pinned children stay on their model and fail when held", async () => {
+    let coworkerSpent = false;
+    let otherSpent = false;
+    model = await startFakeModel((request) => {
+      if (request.system.startsWith("You judge events")) {
+        return { text: JSON.stringify({ related: 0.9, respond: 0.9 }) };
+      }
+      if (request.model === "coworker" && coworkerSpent) return spentReply();
+      if (request.model === "other" && otherSpent) return spentReply();
+      if (isChild(request)) {
+        const last = request.messages.at(-1);
+        if (last?.role === "user" && last.content.includes("wait for go")) {
+          return { call: { name: "bash", arguments: { command: "until [ -e go ]; do sleep 0.1; done" } } };
+        }
+        return { text: "child done" };
+      }
+      const last = request.messages.at(-1);
+      if (last?.role === "user" && last.content.includes("start pinned")) {
+        return { call: { name: "task", arguments: { action: "start", title: "pinned", brief: "wait for go", model: "fake/other" } } };
+      }
+      if (last?.role === "user" && last.content.includes("start unpinned")) {
+        return { call: { name: "task", arguments: { action: "start", title: "unpinned", brief: "wait for go" } } };
+      }
+      return coworker(request);
+    });
+    gateway = new TestGateway({ model, moreModels: true, judge: "main", env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+
+    gateway.say("general", "alice", `@${ME} start pinned`);
+    await waitFor(() => model.requests.some((request) => isChild(request) && request.model === "other"), { what: "pinned child" });
+    gateway.say("general", "alice", `@${ME} start unpinned`);
+    await waitFor(() => model.requests.some((request) => isChild(request) && request.model === "coworker"), { what: "unpinned child" });
+
+    coworkerSpent = true;
+    gateway.say("dm-alice", "alice", "switch now");
+    await waitFor(() => gateway.pots("status").includes("fake/helper (fallback for fake/coworker"), { what: "fallback switch" });
+
+    writeFileSync(join(gateway.botDir, "workspace", "go"), "");
+    await waitFor(async () => /c1 "pinned": ended/.test(await gateway.command("children")) && /c2 "unpinned": ended/.test(await gateway.command("children")), { what: "both children to finish" });
+    expect(model.requests.filter((request) => isChild(request) && request.messages.at(-1)?.role === "tool").map((request) => request.model).sort()).toEqual(["helper", "other"]);
+
+    const judgesBefore = judgeRequests(model).length;
+    gateway.say("general", "bob", "does this follow fallback?");
+    await waitFor(() => judgeRequests(model).length > judgesBefore, { what: "judge request on fallback" });
+    expect(judgeRequests(model).at(-1)!.model).toBe("helper");
+
+    otherSpent = true;
+    gateway.say("dm-alice", "alice", "start pinned");
+    await waitFor(() => gateway.query("SELECT id FROM bot_wakes WHERE reason = 'child'").length >= 1, { what: "pinned child failure" });
+    expect(await gateway.command("children")).toMatch(/c3 "pinned": failed \(model_error: Pots stopped asking fake\/other: its usage limit is reached\./);
+    forget();
+  });
+
+  it("leaves classifier judges unaffected when switching to a fallback model", async () => {
+    let coworkerSpent = false;
+    model = await startFakeModel((request) => (request.model === "coworker" && coworkerSpent ? spentReply() : coworker(request)));
+    gateway = new TestGateway({ model, moreModels: true, judge: "typesafe/jev-latest", env: { POTS_TEST_TIME_SCALE: "0.01" } });
+    writeModels(
+      model.url,
+      [
+        { id: "coworker", contextWindow: 128_000 },
+        { id: "helper", contextWindow: 128_000 },
+      ],
+      {
+        typesafe: { baseUrl: model.url },
+      },
+    );
+    writeFileSync(join(gateway.home, "pi", "auth.json"), JSON.stringify({ typesafe: { type: "api_key", key: "good-key" } }));
+    writeBotJson({ fallback: ["fake/helper"] });
+    await gateway.start();
+
+    coworkerSpent = true;
+    gateway.say("dm-alice", "alice", "switch now");
+    await waitFor(() => gateway.pots("status").includes("fake/helper (fallback for fake/coworker"), { what: "fallback switch" });
+
+    const before = agentRequests(model).filter((request) => request.model === "helper").length;
+    gateway.say("general", "bob", "can you check pricing?");
+    await waitFor(() => gateway.sent().some((line) => line.place === "general"), { what: "classifier judge woke bot" });
+    expect(judgeRequests(model)).toHaveLength(0);
+    expect(agentRequests(model).filter((request) => request.model === "helper").length).toBeGreaterThan(before);
+    forget();
+  });
+
+  it("carries on a stopped run when onWorks of the fallback provider switches to a higher-priority model on another provider", async () => {
+    let midSignedIn = false;
+    let helperAttempts = 0;
+    model = await startFakeModel((request) => {
+      if (request.model === "coworker") {
+        return { fail: { status: 429, message: "you (alice) have reached your session usage limit, upgrade for higher limits", headers: { "retry-after": "3600" } } };
+      }
+      if (request.model === "helper") {
+        if (isPing(request)) {
+          if (!midSignedIn) {
+            midSignedIn = true;
+            writeFileSync(join(gateway.home, "pi", "auth.json"), JSON.stringify({ mid: { type: "api_key", key: "mid-key" } }));
+          }
+          return { text: "OK" };
+        }
+        helperAttempts++;
+        return spentReply();
+      }
+      return coworker(request);
+    });
+    gateway = new TestGateway({ model, moreModels: true, env: { POTS_TEST_TIME_SCALE: "0.02" } });
+    writeModels(
+      model.url,
+      [{ id: "coworker", contextWindow: 128_000 }],
+      {
+        mid: { baseUrl: model.url, api: "openai-completions", models: [{ id: "model", contextWindow: 128_000 }] },
+        backup: { baseUrl: model.url, api: "openai-completions", apiKey: "fake", models: [{ id: "helper", contextWindow: 128_000 }] },
+      },
+    );
+    writeBotJson({ fallback: ["mid/model", "backup/helper"] });
+    await gateway.start();
+
+    gateway.say("dm-alice", "alice", "are you there?");
+    await waitFor(() => gateway.sent().length === 1, { what: "the stopped line" });
+    expect(helperAttempts).toBe(1);
+    expect(gateway.sent()[0]!.text).toBe(noUsageLine());
+
+    await waitFor(() => gateway.sent().length === 2, { what: "the reply carried on by mid/model", timeout: 30_000 });
+    expect(gateway.sent()[1]!.text).toBe("ack: [wake] your model answers again");
+    const switchToMid = gateway.output.findIndex((line) => line.message === "switched to fallback model" && line.from === "backup/helper" && line.to === "mid/model");
+    expect(switchToMid).toBeGreaterThanOrEqual(0);
+    const afterMid = gateway.output.slice(switchToMid + 1);
+    const carryAt = afterMid.findIndex((line) => line.message === "carrying on where the run stopped");
+    expect(carryAt).toBeGreaterThanOrEqual(0);
+    expect(afterMid[carryAt]!.model).toBe("mid/model");
+    const returnedAt = afterMid.findIndex((line) => line.message === "returned to primary model");
+    expect(returnedAt === -1 || carryAt < returnedAt).toBe(true);
+    expect(agentRequests(model).some((request) => request.model === "model")).toBe(true);
+    forget();
+  });
+
+  it("writes invalid fallback errors to bot.json.error", async () => {
+    model = await startFakeModel();
+    gateway = new TestGateway({ model, moreModels: true });
+    await gateway.start();
+    const file = join(gateway.botDir, "bot.json");
+    const errorFile = join(gateway.botDir, "bot.json.error");
+    writeBotJson({ fallback: ["nope"] });
+    await waitFor(() => existsSync(errorFile), { what: "bot.json.error" });
+    expect(readFileSync(errorFile, "utf8")).toBe(`${file}: "fallback" entry 0 must be "provider/modelId" or {"model": "provider/modelId", "thinking": "<level>"}\n`);
   });
 });

@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeState } from "./env-file.ts";
+import { request, within } from "./request.ts";
 import { TIME_SCALE } from "./time.ts";
 import { PACKAGE_NAME, VERSION } from "./version.ts";
 
@@ -10,7 +10,7 @@ const CHECK_EVERY_MS = 24 * 3_600_000 * TIME_SCALE;
 const ANSWER_WAIT_MS = 30_000;
 const NOTICE_GAP_MS = 7 * 24 * 3_600_000 * TIME_SCALE;
 
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+export const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 // Precedence of prerelease identifiers: https://semver.org/#spec-item-11
 function comparePrerelease(a: string | undefined, b: string | undefined): number {
@@ -43,48 +43,37 @@ export function isNewer(candidate: string, current: string): boolean {
   return comparePrerelease(a[4], b[4]) > 0;
 }
 
+export const distTagOf = (version: string): "next" | "latest" => (SEMVER.exec(version)?.[4] === undefined ? "latest" : "next");
+
 // npm reads its settings from npm_config_* variables in any case: https://docs.npmjs.com/cli/v11/using-npm/config#environment-variables
-function latestUrl(): string {
+function newestUrl(): string {
   const registry = process.env.npm_config_registry || process.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
-  return `${registry.replace(/\/+$/, "")}/${PACKAGE_NAME.replace("/", "%2f")}/latest`;
+  return `${registry.replace(/\/+$/, "")}/${PACKAGE_NAME.replace("/", "%2f")}/${distTagOf(VERSION)}`;
 }
 
 interface Assignment {
   running: string;
+  bot?: string;
   at: number;
-  key: string;
-  passed: string[];
-}
-
-export interface ReleaseNote {
-  key: string;
-  file: string;
-  pass: string;
 }
 
 function assignment(file: string): Assignment | undefined {
   if (!existsSync(file)) return undefined;
   const saved = JSON.parse(readFileSync(file, "utf8"));
-  if (typeof saved?.running !== "string" || !SEMVER.test(saved.running) || !Number.isFinite(saved.at) || typeof saved.key !== "string" || !Array.isArray(saved.passed)) {
+  if (typeof saved?.running !== "string" || !SEMVER.test(saved.running) || !Number.isFinite(saved.at)) {
     throw new Error(`invalid release notice in ${file}`);
   }
   return saved;
 }
 
-export function releaseNote(home: string, running: string, bot: string, dm: string, now: number, render: () => string): ReleaseNote | undefined {
+export function takeReleaseNotice(home: string, running: string, bot: string, now: number): boolean {
   const file = join(home, "release-notice.json");
-  const pass = join(home, "release-pass");
-  const key = createHash("sha256").update(JSON.stringify([running, bot, dm])).digest("hex").slice(0, 16);
-  const last = assignment(file);
-  let passed: string[] = [];
-  if (last?.running === running) {
-    const returned = existsSync(pass) && readFileSync(pass, "utf8").trim() === last.key;
-    if (!returned) return last.key === key ? { key, file, pass } : undefined;
-    passed = [...last.passed, last.key];
-    if (passed.includes(key)) return undefined;
-  } else if (last && (!isNewer(running, last.running) || now - last.at < NOTICE_GAP_MS)) return undefined;
-  writeState(file, { note: render(), running, at: now, key, passed }, 2);
-  return { key, file, pass };
+  const given = assignment(file);
+  const last = given && distTagOf(given.running) === distTagOf(running) ? given : undefined;
+  if (last?.running === running) return last.bot === bot;
+  if (last && (!isNewer(running, last.running) || now - last.at < NOTICE_GAP_MS)) return false;
+  writeState(file, { running, bot, at: now } satisfies Assignment);
+  return true;
 }
 
 export class ReleaseWatch {
@@ -101,11 +90,11 @@ export class ReleaseWatch {
     return this.#latest && isNewer(this.#latest, VERSION) ? this.#latest : undefined;
   }
 
-  note(home: string, bot: string, dm: string, render: (latest: string) => string): ReleaseNote | undefined {
+  notice(home: string, bot: string): string | undefined {
     const latest = this.available;
     if (!latest) return undefined;
     try {
-      return releaseNote(home, VERSION, bot, dm, Date.now(), () => render(latest));
+      return takeReleaseNotice(home, VERSION, bot, Date.now()) ? latest : undefined;
     } catch (error) {
       this.#print("could not route the release notice", { error: String(error) });
       return undefined;
@@ -128,9 +117,9 @@ export class ReleaseWatch {
   }
 
   async #check(): Promise<void> {
-    const url = latestUrl();
+    const url = newestUrl();
     try {
-      const response = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(ANSWER_WAIT_MS) });
+      const response = await request(url, { headers: { accept: "application/json" }, signal: within(ANSWER_WAIT_MS) });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const { version } = (await response.json()) as { version?: unknown };
       if (typeof version !== "string" || !SEMVER.test(version)) throw new Error("the answer has no version");

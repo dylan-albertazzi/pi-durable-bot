@@ -1,14 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { platformFile, readPlatform } from "../../src/channels/test/index.ts";
 import { askGatewayToStop } from "../../src/cli/service.ts";
+import { VERSION } from "../../src/core/version.ts";
 import type { FakeModel } from "./fake-model.ts";
+import { WAIT_MS } from "./limits.ts";
 
 const POTS = fileURLToPath(new URL("../../src/cli/pots.ts", import.meta.url));
 export const BOT = "coworker";
@@ -26,6 +30,7 @@ export interface BotOptions {
   readonly promptCacheSeconds?: number;
   readonly longPromptCache?: boolean;
   readonly priced?: boolean;
+  readonly maxTokens?: number;
   readonly env?: Record<string, string | undefined>;
   readonly look?: boolean;
 }
@@ -41,6 +46,28 @@ export interface PlatformRecord {
   readonly message?: string;
   readonly send_id?: string;
   readonly files?: readonly { name?: string; type?: string; url?: string }[];
+}
+
+let noUpdate: Promise<string> | undefined;
+
+function registryWithoutUpdate(): Promise<string> {
+  noUpdate ??= new Promise((resolve) => {
+    const registry = createServer((_request, response) => response.end(JSON.stringify({ version: VERSION })));
+    registry.unref();
+    registry.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(registry.address() as AddressInfo).port}/`));
+  });
+  return noUpdate;
+}
+
+/**
+ * This process's environment with these variables in place of its own. On Windows a name is the same in any letters: vitest
+ * writes those of process.env in capitals (https://github.com/vitest-dev/vitest/blob/v5.1.2/packages/vitest/src/node/pool.ts#L127),
+ * and of two spellings a new process gets only the first (https://nodejs.org/api/child_process.html#child_processspawncommand-args-options).
+ */
+export function environmentWith(more: Record<string, string | undefined>, own: NodeJS.ProcessEnv = process.env, platform = process.platform): Record<string, string | undefined> {
+  const name = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
+  const taken = new Set(Object.keys(more).map(name));
+  return Object.fromEntries([...Object.entries(own).filter(([key]) => !taken.has(name(key))), ...Object.entries(more).filter(([, value]) => value !== undefined)]);
 }
 
 export class TestGateway {
@@ -98,6 +125,7 @@ export class TestGateway {
           models: ["coworker", ...(options.moreModels ? ["helper", "other"] : [])].map((id) => ({
             id,
             contextWindow: 128_000,
+            ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
             input: ["text", "image"],
             ...cache,
             ...(id === "helper" ? { reasoning: true, compat: { supportsReasoningEffort: true } } : {}),
@@ -109,13 +137,43 @@ export class TestGateway {
     writeFileSync(join(this.home, "pi", "models.json"), JSON.stringify(models, null, 2));
   }
 
+  refreshLoginAtStart(refresh: "slow" | "stuck"): { started: () => boolean; stored: () => string } {
+    const auth = join(this.home, "pi", "auth.json");
+    const started = join(this.home, "refresh-started");
+    const extension = join(this.home, "login.mjs");
+    writeFileSync(
+      extension,
+      `import { writeFileSync } from "node:fs";
+export default (pi) => pi.registerProvider({
+  id: "demo", name: "Demo",
+  auth: { oauth: {
+    name: "Demo",
+    login: async () => { throw new Error("not used"); },
+    toAuth: async () => ({}),
+    refresh: async (credential) => {
+      writeFileSync(${JSON.stringify(started)}, "");
+      await new Promise((done) => ${refresh === "slow" ? "setTimeout(done, 2_000)" : "undefined"});
+      return { ...credential, refresh: "new", expires: Date.now() + 3_600_000 };
+    },
+  } },
+  getModels: () => [{ type: "chat", id: "demo", provider: "demo", name: "Demo", api: "demo", baseUrl: "http://127.0.0.1:9", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 1_000 }],
+  refreshModels: async () => {},
+  stream: () => { throw new Error("not used"); },
+  streamSimple: () => { throw new Error("not used"); },
+});
+`,
+    );
+    writeFileSync(join(this.home, "settings.json"), JSON.stringify({ extensions: [extension] }));
+    writeFileSync(auth, JSON.stringify({ demo: { type: "oauth", access: "old", refresh: "old", expires: 1 } }));
+    return { started: () => existsSync(started), stored: () => (JSON.parse(readFileSync(auth, "utf8")) as { demo: { refresh: string } }).demo.refresh };
+  }
+
   async start(args: readonly string[] = ["start"], options: { until?: string } = {}): Promise<void> {
     if (this.#process) throw new Error("already running");
     const from = this.output.length;
-    const env: Record<string, string | undefined> = { ...process.env, POTS_HOME: this.home, PI_CODING_AGENT_DIR: join(this.home, "pi"), NO_COLOR: "1", POTS_TEST_CRASH_FILES: "1", ...this.#env };
-    for (const [key, value] of Object.entries(env)) if (value === undefined) delete env[key];
+    const npm_config_registry = await registryWithoutUpdate();
     const child = spawn(process.execPath, [POTS, ...args], {
-      env,
+      env: environmentWith({ POTS_HOME: this.home, PI_CODING_AGENT_DIR: join(this.home, "pi"), NO_COLOR: "1", POTS_TEST_CRASH_FILES: "1", npm_config_registry, ...this.#env }),
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.#process = child;
@@ -147,7 +205,7 @@ export class TestGateway {
         if (options.until !== undefined) return this.output.slice(from).some((line) => line.message === options.until);
         return this.output.slice(from).some((line) => line.message === "bot started") && this.output.slice(from).some((line) => line.message === "started");
       },
-      { timeout: 20_000, what: "the bot to start" },
+      { what: "the bot to start" },
     );
   }
 
@@ -180,13 +238,13 @@ export class TestGateway {
   async dispose(): Promise<void> {
     if (process.platform === "win32" && this.#process?.pid !== undefined) {
       try {
-        execFileSync("taskkill", ["/F", "/T", "/PID", String(this.#process.pid)], { stdio: "ignore", timeout: 10_000 });
+        execFileSync("taskkill", ["/F", "/T", "/PID", String(this.#process.pid)], { stdio: "ignore", timeout: WAIT_MS });
       } catch {}
     }
     await this.kill();
     if (process.platform === "linux") {
       try {
-        execFileSync("systemctl", ["--user", "stop", this.slice], { stdio: "ignore", timeout: 10_000 });
+        execFileSync("systemctl", ["--user", "stop", this.slice], { stdio: "ignore", timeout: WAIT_MS });
       } catch {}
     }
     rmSync(this.home, { recursive: true, force: true });
@@ -206,7 +264,7 @@ export class TestGateway {
   run(args: readonly string[], options: { input?: string; env?: Record<string, string>; cwd?: string } = {}): Promise<{ status: number | null; stdout: string; stderr: string }> {
     const signal = waiting.getStore();
     const child = spawn(process.execPath, [POTS, ...args], {
-      env: { ...process.env, POTS_HOME: this.home, NO_COLOR: "1", ...options.env },
+      env: environmentWith({ POTS_HOME: this.home, NO_COLOR: "1", ...options.env }),
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(signal ? { signal } : {}),
     });
@@ -232,10 +290,6 @@ export class TestGateway {
 
   crashAfterNextSend(): void {
     writeFileSync(join(this.botDir, "crash-after-send"), "");
-  }
-
-  crashBeforeNextMemoryPass(): void {
-    writeFileSync(join(this.botDir, "crash-before-memory-pass"), "");
   }
 
   crashAfterNextModelBack(): void {
@@ -286,7 +340,7 @@ export class TestGateway {
   }
 
   query<T>(sql: string, ...params: (string | number)[]): T[] {
-    const db = new DatabaseSync(join(this.botDir, "bot.sqlite"), { readOnly: true, timeout: 5_000 });
+    const db = new DatabaseSync(join(this.botDir, "bot.sqlite"), { readOnly: true, timeout: WAIT_MS });
     try {
       return db.prepare(sql).all(...params) as T[];
     } finally {
@@ -298,7 +352,7 @@ export class TestGateway {
 const waiting = new AsyncLocalStorage<AbortSignal>();
 
 export async function waitFor(check: () => boolean | Promise<boolean>, options: { timeout?: number; what?: string } = {}): Promise<void> {
-  const deadline = Date.now() + (options.timeout ?? 15_000);
+  const deadline = Date.now() + (options.timeout ?? WAIT_MS);
   const timedOut = () => new Error(`timed out waiting for ${options.what ?? "a condition"}`);
   for (;;) {
     const controller = new AbortController();

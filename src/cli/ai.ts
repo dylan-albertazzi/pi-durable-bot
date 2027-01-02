@@ -6,6 +6,7 @@ import { type Context, Console, Effect, Redacted, Terminal } from "effect";
 import { Prompt } from "effect/cli";
 import { ADD_AGY, AGY, addLocalModel, aiChoices, LOCAL_SERVERS, localProblem, serverModels } from "../agent/ai-choices.ts";
 import { runningGateway } from "../core/home.ts";
+import { noConnection, setProxyCommand, shownProxy } from "../core/proxy.ts";
 import { userError } from "./control.ts";
 import { type Words, words } from "./words.ts";
 
@@ -108,9 +109,10 @@ const signInTo = (models: Models, chosen: string, way: AuthType) =>
     }
     const error = yield* tryLogin(models, providerId, way);
     if (error !== undefined) return { failed: w.signInFailed(error) } satisfies Outcome;
-    const chat = yield* Effect.promise(() => models.getAvailable(providerId));
+    const unread = (error: unknown) => userError(w.modelsUnread(way === "api_key", shownProblem(error instanceof Error ? error.message : String(error))));
+    const chat = yield* Effect.tryPromise({ try: () => models.getAvailable(providerId), catch: unread });
     if (chat.length > 0) return { model: yield* chooseModel(models, chat, yield* Effect.promise(async () => (await piModels()).piDefaultModel(providerId))) } satisfies Outcome;
-    const judges = (yield* Effect.promise(() => models.getAvailableOfType("classifier", providerId))).map((model) => `${model.provider}/${model.id}`);
+    const judges = (yield* Effect.tryPromise({ try: () => models.getAvailableOfType("classifier", providerId), catch: unread })).map((model) => `${model.provider}/${model.id}`);
     if (judges.length === 0) return { failed: w.nothingForLogin } satisfies Outcome;
     yield* Console.log(w.trying(judges[0]!));
     const judgeError = yield* tryJudge(models, judges[0]!);
@@ -126,20 +128,23 @@ const attempt = <R>(setUp: Effect.Effect<Outcome, Terminal.QuitError | ReturnTyp
   );
 
 export const usable = (models: Models) =>
-  Effect.promise(async () => ({
-    /*
-     * pi's ModelRuntime.getAvailable() with no provider returns the list of its last refresh that was not overtaken:
-     * https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/model-runtime.ts#L361
-     * https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/model-runtime.ts#L508-L509
-     */
-    models: (await models.getAvailableOfType("chat")).map((model) => `${model.provider}/${model.id}`),
-    judges: (await models.getAvailableOfType("classifier")).map((model) => `${model.provider}/${model.id}`),
-  }));
+  Effect.tryPromise({
+    try: async () => ({
+      /*
+       * pi's ModelRuntime.getAvailable() with no provider returns the list of its last refresh that was not overtaken:
+       * https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/model-runtime.ts#L361
+       * https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/model-runtime.ts#L508-L509
+       */
+      models: (await models.getAvailableOfType("chat")).map((model) => `${model.provider}/${model.id}`),
+      judges: (await models.getAvailableOfType("classifier")).map((model) => `${model.provider}/${model.id}`),
+    }),
+    catch: (error) => userError(`Pots could not read the models that pi can use: ${shownProblem(error instanceof Error ? error.message : String(error))}`),
+  });
 
 export const checkModel = (models: Models, model: string) =>
   Effect.gen(function* () {
     const slash = model.indexOf("/");
-    if (slash <= 0) return yield* Effect.fail(userError(`--model must be "provider/modelId", for example anthropic/claude-opus-5-5`));
+    if (slash <= 0) return yield* Effect.fail(userError(`--model must be "provider/modelId", for example anthropic/claude-opus-5-6`));
     const provider = model.slice(0, slash);
     const id = model.slice(slash + 1);
     const available = yield* Effect.promise(() => models.getAvailable(provider));
@@ -190,13 +195,20 @@ const chooseModel = (models: Models, available: readonly Model<Api>[], piDefault
 
 const piModels = () => import("../agent/models.ts");
 
-const tryModel = (models: Models, model: Model<Api>) => Effect.promise(async () => (await piModels()).modelProblem(models, model));
+const shownProblem = (error: string, url?: string) => (noConnection(error, url) ? words().noConnection(shownProxy(), setProxyCommand()) : error);
+
+const tryModel = (models: Models, model: Model<Api>) =>
+  Effect.promise(async () => {
+    const problem = await (await piModels()).modelProblem(models, model);
+    return problem === undefined ? undefined : shownProblem(problem, model.baseUrl);
+  });
 
 const tryLogin = (models: Models, providerId: string, type: AuthType) =>
   Effect.gen(function* () {
     const terminal = yield* Effect.context<Prompt.Environment>();
     const pi = yield* Effect.promise(piModels);
     const deviceId = yield* Effect.promise(() => pi.piDeviceId());
+    const { CredentialSynchronizationError } = yield* Effect.promise(() => import("@earendil-works/pi-coding-agent"));
     const interaction =
       type === "api_key"
         ? pi.tryingKeys(models, providerId, terminalInteraction(terminal), yield* Effect.promise(() => pi.piDefaultModel(providerId).catch(() => undefined)), (model) => console.log(words().trying(model)))
@@ -204,7 +216,7 @@ const tryLogin = (models: Models, providerId: string, type: AuthType) =>
     const error = yield* Effect.promise(() =>
       models.login(providerId, type, interaction, { getDeviceId: () => deviceId }).then(
         () => undefined,
-        (error: unknown) => error,
+        (error: unknown) => (error instanceof CredentialSynchronizationError ? undefined : error),
       ),
     );
     if (error === undefined) {
@@ -219,7 +231,7 @@ const tryLogin = (models: Models, providerId: string, type: AuthType) =>
     }
     if (Terminal.isQuitError(error)) return yield* Effect.fail(error);
     if (error instanceof pi.KeyRefused) return words().providerRefusedKey;
-    return error instanceof Error ? error.message : String(error);
+    return shownProblem(error instanceof Error ? error.message : String(error));
   });
 
 export const checkJudge = (models: Models, judge: string, mainModel: string) =>
